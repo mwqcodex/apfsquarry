@@ -1,0 +1,13 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "caassien/apfsquarry/cmd/main"
+
+// Values
+
+// Errors
+
+// Types and methods
+type Options
+
+// Type aliases
+
+// Traits

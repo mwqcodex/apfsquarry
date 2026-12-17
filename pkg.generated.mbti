@@ -1,0 +1,127 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "caassien/apfsquarry"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub const BTNODE_FIXED_KV_SIZE : Int32 = 0x0004
+
+pub const BTNODE_LEAF : Int32 = 0x0002
+
+pub const BTNODE_ROOT : Int32 = 0x0001
+
+pub const BTREE_INFO_SIZE : Int64 = 40
+
+pub const BTREE_NODE_HEADER_SIZE : Int64 = 56
+
+pub const DEFAULT_BLOCK_SIZE : Int64 = 4096
+
+pub const OBJ_HEADER_SIZE : Int64 = 32
+
+pub fn bytes_to_string(ArrayView[Byte]) -> String
+
+pub fn find_container(Bytes) -> Int64 raise DecodeError
+
+pub fn hex4(FixedArray[Byte]) -> String
+
+pub fn hex64(UInt64) -> String
+
+pub fn mask_bytes(UInt32) -> FixedArray[Byte]
+
+pub fn parse_node(Block) -> BTreeNode raise DecodeError
+
+pub fn parse_volume(Block, Container) -> Volume raise DecodeError
+
+pub fn read_block(Bytes, Int64, Int64) -> Block raise DecodeError
+
+pub fn read_container_at(Bytes, Int64, Int64) -> Container raise DecodeError
+
+// Errors
+pub suberror DecodeError {
+  BadMagic(what~ : String, expected~ : FixedArray[Byte], found~ : FixedArray[Byte])
+  OutOfBounds(what~ : String, offset~ : Int64, size~ : Int64, limit~ : Int64)
+  BadChecksum(block~ : Int64, stored~ : UInt64, computed~ : UInt64)
+  Corrupt(what~ : String, detail~ : String)
+  Unsupported(what~ : String)
+  BadValue(field~ : String, value~ : Int64)
+}
+pub fn DecodeError::to_string(Self) -> String
+
+// Types and methods
+pub(all) struct BTreeNode {
+  block : Block
+  flags : Int32
+  level : Int32
+  nkeys : Int32
+  toc_offset : Int64
+  keys_start : Int64
+  vals_start : Int64
+  fixed_kv : Bool
+  key_size : Int64
+  val_size : Int64
+}
+pub fn BTreeNode::entry(Self, Int32, Int64, Int64) -> (BytesView, BytesView) raise DecodeError
+
+#derive(@debug.Debug)
+pub(all) struct Block {
+  number : Int64
+  oid : UInt64
+  xid : UInt64
+  otype : UInt32
+  subtype : UInt32
+  bytes : Bytes
+}
+pub fn Block::is_ephemeral(Self) -> Bool
+pub fn Block::is_physical(Self) -> Bool
+pub fn Block::type_code(Self) -> Int32
+
+#derive(@debug.Debug)
+pub(all) struct Container {
+  image : Bytes
+  base_block : Int64
+  block_size : Int64
+  block_count : Int64
+  uuid : FixedArray[Byte]
+  next_xid : UInt64
+  xp_desc_base : Int64
+  xp_data_base : Int64
+  xp_desc_blocks : Int32
+  xp_data_blocks : Int32
+  xp_desc_index : Int32
+  xp_desc_len : Int32
+  omap_oid : Int64
+  fs_oids : Array[Int64]
+}
+pub fn Container::block(Self, Int64) -> Block raise DecodeError
+pub fn Container::object_map(Self) -> ObjectMap raise DecodeError
+pub fn Container::read_virtual(Self, Int64) -> Block raise DecodeError
+pub fn Container::virtual_to_physical(Self, Int64) -> Int64 raise DecodeError
+pub fn Container::volume(Self, Int32) -> Volume raise DecodeError
+
+pub(all) struct ObjectMap {
+  flags : Int32
+  snapshot_count : Int32
+  tree_oid : Int64
+  snapshot_tree_oid : Int64
+}
+
+#derive(@debug.Debug)
+pub(all) struct Volume {
+  container : Container
+  oid : Int64
+  name : String
+  case_insensitive : Bool
+  encrypted : Bool
+  root_tree_oid : Int64
+  extentref_tree_oid : Int64
+  omap_oid : Int64
+  file_count : Int64
+  dir_count : Int64
+  block_size : Int64
+}
+
+// Type aliases
+
+// Traits
