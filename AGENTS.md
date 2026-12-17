@@ -1,0 +1,87 @@
+# Working notes for this repository
+
+Notes for whoever picks this up next, human or otherwise. The README says what
+the library does; this says where the format bit back.
+
+## The three bugs the fixtures found
+
+All three were invisible to anything but real bytes, and all three are
+recorded here because they are the shape of mistake this format invites.
+
+**B-tree node fields are two bytes each.** `btn_flags` and `btn_level` are
+`u16`. Reading them as `u32` shifts `btn_nkeys` by four bytes, so it reads the
+high half of `btn_table_space.len` and reports 29,360,128 keys for a node with
+one entry. Check every field width against `DiskStruct.h` before reading it;
+APFS mixes `u16`, `u32` and `u64` inside the same header.
+
+**The table of contents is two runs, not one.** A fixed-size node stores
+`kvoff_t` = (key offset `u16`, value offset `u16`), so a 4-byte slot holds two
+fields. The key offsets are the first half of the table space and the value
+offsets start halfway through. Reading a slot as one little-endian `u32`
+combines them: a key at 0 and a value at 16 becomes 1,048,576, which indexes a
+megabyte past the start of a 4 KiB block.
+
+**Values are read backward, and the root stops early.** A value's offset is
+measured *backward* from the end of the value area, and a root node's value
+area ends 40 bytes before the block does because `btree_info_t` lives there.
+Both have to hold at once.
+
+## Volume superblock offsets
+
+Read fields by absolute offset (`read_u64_at(bytes, 264L, ...)`), not by
+walking a cursor. `apfs_superblock_t` has a reserved gap that the reference
+struct does not name: `apfs_fs_flags` is at 264 on disk, and `apfs_volname` at
+704, neither of which is where the published field sizes put them. One wrong
+skip silently shifts every field after it - the first version of this parser
+read the volume name out of a UUID.
+
+These offsets were pinned by dumping the region and finding `newfs_apfs` at
+272 and the volume name at 704:
+
+```
+256  last modification time
+264  apfs_fs_flags                  (1 = APFS_FS_UNENCRYPTED)
+272  apfs_formatted_by             ("newfs_apfs (2811.160.7.0.4)")
+704  apfs_volname
+```
+
+## The checksum sums to zero
+
+`Fletcher64(words[2..])` then `Fletcher64(words[0..2], state)` must equal
+`(0, 0)`. Not "compare against the stored value" - fold the stored value in
+last and require zero. Both `0x0000000000000000` and `0xFFFFFFFFFFFFFFFF` in
+the checksum field mean "no checksum": an unwritten block and a block whose
+producer skipped it (the space manager's bitmaps). Rejecting either makes the
+reader refuse a good container.
+
+## Fixtures
+
+`internal/fixtures/*.raw` are checked in and were produced by macOS. Regenerate
+with `scripts/make_fixtures.sh` on a Mac. They cannot be reproduced
+byte-for-byte - every superblock carries a UUID and a transaction id - so
+`--check` compares the volume description instead of the bytes.
+
+`fresh.raw` is a whole-disk image (GPT, container at byte 20480) and
+`populated.raw` is a bare container (container at byte 0). Both shapes occur in
+the wild and both are tested; a reader that only handles one works on its
+author's machine only.
+
+## Toolchain habits
+
+- `moon fmt` and `moon check --deny-warn` must both be clean. The CI runs
+  `moon fmt --check` and fails on any warning.
+- `moon test --target wasm-gc` as well as native. `Int` is 32 bits on wasm and
+  64 on native, which is why every offset here is `Int64`.
+- `derive(Debug)` on the public types is used by tests through
+  `@debug.inspect`; `Show` impls were removed because nothing used them.
+
+## What is deliberately missing
+
+Each of these is reported as `Unsupported` rather than half-implemented, and
+the distinction matters: a reader that guesses returns wrong answers that look
+like right ones.
+
+- encrypted volume data (the keybag machinery)
+- object maps with interior nodes
+- snapshot traversal
+- any writing at all

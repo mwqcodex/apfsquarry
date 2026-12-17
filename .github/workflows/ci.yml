@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux is the interesting case: it has no hdiutil and no APFS
+        # toolchain, so it proves the reader stands on its own and that the
+        # committed fixtures are enough to verify it. macOS is where the
+        # fixtures come from; there the job also re-runs the generator and
+        # checks the images still describe the same volumes.
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MoonBit
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> $GITHUB_PATH
+
+      - name: Show toolchain versions
+        run: |
+          moon version --all
+          moonc -v
+
+      - name: Update dependencies
+        run: moon update
+
+      - name: Check formatting
+        run: moon fmt --check
+
+      - name: Check
+        run: moon check --deny-warn
+
+      - name: Test (native)
+        run: moon test --target native
+
+      - name: Test (wasm-gc)
+        # The reader runs on both backends, and `Int` is 32 bits on one and 64
+        # on the other. Every offset in this library is an `Int64` for that
+        # reason, but the test suite is what proves it.
+        run: moon test --target wasm-gc
+
+      - name: Build CLI
+        run: moon build cmd/main
+
+      - name: Read the committed fixtures
+        run: |
+          moon run cmd/main -- internal/fixtures/fresh.raw
+          moon run cmd/main -- internal/fixtures/populated.raw
+
+  fixtures:
+    name: fixtures still regenerate
+    runs-on: macos-latest
+    # Regenerating needs `hdiutil`, so this job is macOS only and manual: the
+    # fixtures are committed, and a failure here means the *generator* broke,
+    # not that a pull request did.
+    if: github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MoonBit
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> $GITHUB_PATH
+
+      - name: Update dependencies
+        run: moon update
+
+      - name: Check the committed fixtures are still current
+        run: ./scripts/make_fixtures.sh --check
