@@ -1,0 +1,376 @@
+// The APFS container: its superblock, its object map, and the volumes
+// inside it.
+//
+// A container is the thing macOS calls an "APFS Container" in Disk Utility.
+// It holds one or more volumes, which share the container's free space. The
+// two are separate address spaces and that separation is the source of most
+// of the confusion in reading an image:
+//
+//   * Physical block numbers are offsets into the image. The container
+//     superblock, the checkpoint descriptor area and the object map's own
+//     B-tree nodes live at physical blocks.
+//   * Virtual object ids are not block numbers. Every volume superblock, and
+//     everything a volume's B-trees reference, is a virtual id that has to be
+//     looked up in an object map to find its physical block.
+//
+// Skipping the object map is the mistake that makes a reader return "the
+// image has no volumes": `nx_fs_oid[0]` reads as 1026 in a fresh image, and
+// block 1026 is somewhere in the middle of nothing. The volume superblock is
+// at whatever physical block the map says 1026 lives at - 90 in the image the
+// tests use.
+
+///|
+/// The `NXSB` container superblock, as far as a reader needs it.
+///
+/// Only the fields that lead somewhere else are kept. `nx_features`,
+/// `nx_counters` and the rest describe the container's state; they matter to
+/// `fsck` and to the space manager, not to reading a file out of it.
+#derive(Debug)
+pub(all) struct Container {
+  image : Bytes
+  /// The block the container starts at, in blocks relative to the image.
+  /// A whole-disk image usually has a GPT in front, so this is not zero.
+  base_block : Int64
+  block_size : Int64
+  block_count : Int64
+  uuid : FixedArray[Byte]
+  next_xid : UInt64
+  xp_desc_base : Int64
+  xp_data_base : Int64
+  xp_desc_blocks : Int32
+  xp_data_blocks : Int32
+  xp_desc_index : Int32
+  xp_desc_len : Int32
+  omap_oid : Int64
+  /// Virtual object ids of the volumes in this container. Zero entries are
+  /// unused slots: `nx_max_file_systems` is the array's capacity, not a
+  /// count, and a fresh single-volume container has one entry followed by
+  /// 99 zeroes.
+  fs_oids : Array[Int64]
+}
+
+///|
+/// The `NXSB` magic.
+
+///|
+/// `NXSB` as a little-endian 32-bit value: `N` is the low byte.
+const NXSB_MAGIC : UInt32 = 0x4253584E
+
+///|
+/// The `APSB` magic that introduces a volume superblock.
+
+///|
+/// Size of the `nx_superblock_t` fields a reader parses, from the magic
+/// through `nx_fs_oid`.
+
+///|
+/// Number of volume slots in the on-disk array.
+const NX_MAX_FILE_SYSTEMS : Int32 = 100
+
+///|
+/// Reads a four-byte magic as a little-endian 32-bit value.
+///
+/// The comparison is done as an integer rather than across byte arrays: a
+/// `FixedArray` is not a constant type in MoonBit, so a magic written as an
+/// array would have to be built on every call.
+fn Cursor::magic32(self : Cursor, what : String) -> UInt32 raise DecodeError {
+  let mut v : UInt32 = 0U
+  let mut i = 0
+  while i < 4 {
+    let b = self.byte(what).to_int().reinterpret_as_uint()
+    v = v | (b << (8 * i))
+    i = i + 1
+  }
+  v
+}
+
+///|
+/// Reads the container superblock at `base_block`.
+///
+/// `base_block` is where the container begins *in blocks of `block_size`*.
+/// A bare APFS image has it at block 0; a whole-disk image with a GPT has the
+/// container starting at a byte offset that is not a multiple of the block
+/// size in the general case, so this takes a byte offset instead of a block
+/// number. See `read_container_at`.
+pub fn read_container_at(
+  image : Bytes,
+  byte_offset : Int64,
+  block_size : Int64,
+) -> Container raise DecodeError {
+  if block_size <= 0L {
+    raise BadValue(field="block_size", value=block_size)
+  }
+  let limit = image.length().to_int64()
+  if byte_offset < 0L || byte_offset + block_size > limit {
+    raise OutOfBounds(
+      what="container superblock",
+      offset=byte_offset,
+      size=block_size,
+      limit~,
+    )
+  }
+  let bytes = image[byte_offset.to_int():(byte_offset + block_size).to_int()].to_owned()
+  let block = read_block_from(bytes, 0L, block_size, byte_offset)
+  let c = Cursor::new(bytes)
+  c.skip(OBJ_HEADER_SIZE, "object header")
+  let magic = c.magic32("nx_magic")
+  if magic != NXSB_MAGIC {
+    raise BadMagic(
+      what="container superblock",
+      expected=mask_bytes(NXSB_MAGIC),
+      found=mask_bytes(magic),
+    )
+  }
+  let disk_block_size = c.u32("nx_block_size").reinterpret_as_int().to_int64()
+  if disk_block_size != block_size {
+    raise Corrupt(
+      what="container superblock",
+      detail="superblock says block size \{disk_block_size}, reader was told \{block_size}",
+    )
+  }
+  let block_count = c.u64("nx_block_count").reinterpret_as_int64()
+  let _features = c.u64("nx_features")
+  let _ro_compat = c.u64("nx_readonly_compatible_features")
+  let _incompat = c.u64("nx_incompatible_features")
+  let uuid = FixedArray::make(16, b'\x00')
+  let mut i = 0
+  while i < 16 {
+    uuid[i] = c.byte("nx_uuid").to_int().to_byte()
+    i = i + 1
+  }
+  let _next_oid = c.u64("nx_next_oid")
+  let next_xid = c.u64("nx_next_xid")
+  let xp_desc_blocks = c.u32("nx_xp_desc_blocks").reinterpret_as_int()
+  let xp_data_blocks = c.u32("nx_xp_data_blocks").reinterpret_as_int()
+  let xp_desc_base = c.u64("nx_xp_desc_base").reinterpret_as_int64()
+  let xp_data_base = c.u64("nx_xp_data_base").reinterpret_as_int64()
+  let _xp_desc_next = c.u32("nx_xp_desc_next")
+  let _xp_data_next = c.u32("nx_xp_data_next")
+  let xp_desc_index = c.u32("nx_xp_desc_index").reinterpret_as_int()
+  let xp_desc_len = c.u32("nx_xp_desc_len").reinterpret_as_int()
+  let _xp_data_index = c.u32("nx_xp_data_index")
+  let _xp_data_len = c.u32("nx_xp_data_len")
+  let _spaceman_oid = c.u64("nx_spaceman_oid")
+  let omap_oid = c.u64("nx_omap_oid").reinterpret_as_int64()
+  let _reaper_oid = c.u64("nx_reaper_oid")
+  let _test_type = c.u32("nx_test_type")
+  let _max_fs = c.u32("nx_max_file_systems")
+  let fs_oids : Array[Int64] = []
+  let mut slot = 0
+  while slot < NX_MAX_FILE_SYSTEMS {
+    let oid = c.u64("nx_fs_oid").reinterpret_as_int64()
+    if oid != 0L {
+      fs_oids.push(oid)
+    }
+    slot = slot + 1
+  }
+  let _ = block
+  {
+    image,
+    base_block: byte_offset / block_size,
+    block_size,
+    block_count,
+    uuid,
+    next_xid,
+    xp_desc_base,
+    xp_data_base,
+    xp_desc_blocks,
+    xp_data_blocks,
+    xp_desc_index,
+    xp_desc_len,
+    omap_oid,
+    fs_oids,
+  }
+}
+
+///|
+/// Reads a block whose bytes are already in hand.
+///
+/// `read_block` takes the whole image and a block number; `read_container_at`
+/// already sliced the container's first block out, so it needs a variant that
+/// verifies and parses bytes it was given. `origin` is the byte offset those
+/// bytes came from, so a checksum failure can name a position in the image
+/// rather than in a slice.
+fn read_block_from(
+  bytes : Bytes,
+  number : Int64,
+  _block_size : Int64,
+  origin : Int64,
+) -> Block raise DecodeError {
+  let _stored = verify_block_at(bytes, origin)
+  let c = Cursor::new(bytes)
+  let _cksum = c.u64("object header checksum")
+  let oid = c.u64("object header oid")
+  let xid = c.u64("object header xid")
+  let otype = c.u32("object header type")
+  let subtype = c.u32("object header subtype")
+  { number, oid, xid, otype, subtype, bytes, }
+}
+
+///|
+/// Reads a block of the container at block number `number`.
+pub fn Container::block(
+  self : Container,
+  number : Int64,
+) -> Block raise DecodeError {
+  if number < 0L || number >= self.block_count {
+    raise BadValue(field="block_number", value=number)
+  }
+  let offset = self.base_block * self.block_size + number * self.block_size
+  let limit = self.image.length().to_int64()
+  if offset < 0L || offset + self.block_size > limit {
+    raise OutOfBounds(what="block", offset~, size=self.block_size, limit~)
+  }
+  let bytes = self.image[offset.to_int():(offset + self.block_size).to_int()].to_owned()
+  let _stored = verify_block_at(bytes, offset)
+  let c = Cursor::new(bytes)
+  let _cksum = c.u64("object header checksum")
+  let oid = c.u64("object header oid")
+  let xid = c.u64("object header xid")
+  let otype = c.u32("object header type")
+  let subtype = c.u32("object header subtype")
+  { number, oid, xid, otype, subtype, bytes, }
+}
+
+///|
+/// The container's object map, parsed from its `omap_phys_t`.
+///
+/// `om_tree_oid` is a *physical* block number even though it is an `oid`:
+/// the map of virtual objects cannot itself be found by a virtual lookup, so
+/// the format fixes it in place.
+pub(all) struct ObjectMap {
+  flags : Int32
+  snapshot_count : Int32
+  tree_oid : Int64
+  snapshot_tree_oid : Int64
+}
+
+///|
+/// Reads the container's object map.
+pub fn Container::object_map(self : Container) -> ObjectMap raise DecodeError {
+  let block = self.block(self.omap_oid)
+  let c = Cursor::new(block.bytes)
+  c.skip(OBJ_HEADER_SIZE, "omap object header")
+  let flags = c.u32("om_flags").reinterpret_as_int()
+  let snapshot_count = c.u32("om_snap_count").reinterpret_as_int()
+  let _tree_type = c.u32("om_tree_type")
+  let _snap_tree_type = c.u32("om_snapshot_tree_type")
+  let tree_oid = c.u64("om_tree_oid").reinterpret_as_int64()
+  let snapshot_tree_oid = c.u64("om_snapshot_tree_oid").reinterpret_as_int64()
+  { flags, snapshot_count, tree_oid, snapshot_tree_oid, }
+}
+
+///|
+/// Resolves a virtual object id to a physical block through the container's
+/// object map, and reads that block.
+///
+/// This is the lookup that makes APFS readable at all. The map is a B-tree
+/// keyed by `(oid, xid)`, and a lookup for an object that has been rewritten
+/// returns the version with the highest `xid` that is not after the one being
+/// read - which is what a filesystem counter does.
+pub fn Container::read_virtual(
+  self : Container,
+  oid : Int64,
+) -> Block raise DecodeError {
+  let paddr = self.virtual_to_physical(oid)
+  self.block(paddr)
+}
+
+///|
+/// Resolves a virtual object id to a physical block number.
+pub fn Container::virtual_to_physical(
+  self : Container,
+  oid : Int64,
+) -> Int64 raise DecodeError {
+  if oid <= 0L {
+    raise BadValue(field="virtual oid", value=oid)
+  }
+  let omap = self.object_map()
+  let node = parse_node(self.block(omap.tree_oid))
+  // The object map's keys are `omap_key_t` = 16 bytes and its values are
+  // `omap_val_t` = 16 bytes on every APFS version that has shipped. The node
+  // itself carries the sizes from its `btree_info_t` when the tree is
+  // fixed-size, so those are preferred when present.
+  let key_len = if node.key_size > 0L { node.key_size } else { 16L }
+  let val_len = if node.val_size > 0L { node.val_size } else { 16L }
+  self.search_map(node, oid, key_len, val_len)
+}
+
+///|
+/// Searches an object map node for `oid`, returning the physical block.
+///
+/// Only leaf nodes are searched. A non-leaf node holds keys that are upper
+/// bounds for the child subtrees, and descending correctly means picking the
+/// first child whose key is greater than the target, then reading
+/// `oid` from that child - the value of a non-leaf entry is a single
+/// `oid_t`. That descent is not implemented here because every container this
+/// reader has been pointed at has a map with a single leaf root; a map large
+/// enough to need interior nodes is reported as unsupported rather than
+/// searched wrongly.
+fn Container::search_map(
+  _self : Container,
+  node : BTreeNode,
+  oid : Int64,
+  key_len : Int64,
+  val_len : Int64,
+) -> Int64 raise DecodeError {
+  if node.level != 0 {
+    raise Unsupported(
+      what="object map with interior nodes (a multi-level B-tree)",
+    )
+  }
+  let mut i = 0
+  let mut best_paddr : Int64 = -1L
+  let mut best_xid : UInt64 = 0UL
+  while i < node.nkeys {
+    let (key, val) = node.entry(i, key_len, val_len)
+    if key.length() < 16 {
+      raise Corrupt(
+        what="object map key",
+        detail="entry \{i} has a \{key.length()}-byte key, expected 16",
+      )
+    }
+    let kc = Cursor::new(key.to_owned())
+    let koid = kc.u64("omap_key.oid").reinterpret_as_int64()
+    let kxid = kc.u64("omap_key.xid")
+    if koid == oid {
+      if val.length() < 16 {
+        raise Corrupt(
+          what="object map value",
+          detail="entry \{i} has a \{val.length()}-byte value, expected 16",
+        )
+      }
+      let vc = Cursor::new(val.to_owned())
+      let _flags = vc.u32("omap_val.flags")
+      let _size = vc.u32("omap_val.size")
+      let paddr = vc.u64("omap_val.paddr").reinterpret_as_int64() // Keep the entry with the highest xid: an object that has been
+      // rewritten more than once appears more than once.
+      if paddr != 0L && (best_paddr == -1L || kxid > best_xid) {
+        best_paddr = paddr
+        best_xid = kxid
+      }
+    }
+    i = i + 1
+  }
+  if best_paddr == -1L {
+    raise Corrupt(
+      what="object map",
+      detail="no mapping for virtual object \{oid}",
+    )
+  }
+  best_paddr
+}
+
+///|
+/// Reads the volume superblock for the `index`th volume of the container.
+pub fn Container::volume(
+  self : Container,
+  index : Int32,
+) -> Volume raise DecodeError {
+  if index < 0 || index >= self.fs_oids.length() {
+    raise BadValue(field="volume index", value=index.to_int64())
+  }
+  let oid = self.fs_oids[index]
+  let block = self.read_virtual(oid)
+  parse_volume(block, self)
+}
