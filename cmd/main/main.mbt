@@ -139,3 +139,69 @@ fn main {
     e => println("apfsquarry: \{e.to_string()}")
   }
 }
+
+///|
+test "usage is printed when no path is given" {
+  let o = parse_args(["moon"]) catch {
+    _ => fail("an empty argument list is valid")
+  }
+  assert_eq(o.path, "")
+  assert_eq(o.usage, false)
+}
+
+///|
+test "-h and --help set usage" {
+  let a = parse_args(["moon", "-h"]) catch { _ => fail("should parse") }
+  assert_eq(a.usage, true)
+  let b = parse_args(["moon", "--help"]) catch { _ => fail("should parse") }
+  assert_eq(b.usage, true)
+}
+
+///|
+test "an unknown option is rejected" {
+  let _ = parse_args(["moon", "--verbose"]) catch { _ => return }
+  fail("--verbose is not an option this command has")
+}
+
+///|
+test "locate reports a message for something that is not an image" {
+  let not_an_image : Bytes = FixedArray::make(8192, b'\x00').unsafe_reinterpret_as_bytes()
+  match locate(not_an_image) {
+    Ok(_) => fail("zeroes are not an APFS image")
+    Err(msg) => assert_true(msg.contains("container"))
+  }
+}
+
+///|
+test "read_volume reports a message for an index past the end" {
+  let image = @fs.read_file_to_bytes("internal/fixtures/fresh.raw") catch {
+    _ => return
+  }
+  let container = match locate(image) {
+    Ok(c) => c
+    Err(_) => return
+  }
+  match read_volume(container, 99) {
+    Ok(_) => fail("there is no hundredth volume")
+    Err(msg) => assert_true(msg.length() > 0)
+  }
+}
+
+///|
+test "a real image locates and reads" {
+  let image = @fs.read_file_to_bytes("internal/fixtures/fresh.raw") catch {
+    _ => return
+  }
+  let container = match locate(image) {
+    Ok(c) => c
+    Err(e) => {
+      fail("locate: \{e}")
+      return
+    }
+  }
+  assert_eq(container.fs_oids.length(), 1)
+  match read_volume(container, 0) {
+    Ok(v) => assert_eq(v.name, "Fixture")
+    Err(e) => fail("read_volume: \{e}")
+  }
+}

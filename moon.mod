@@ -1,10 +1,10 @@
-name = "caassien/apfsquarry"
+name = "mwqcodex/apfsquarry"
 
 version = "0.1.0"
 
 readme = "README.mbt.md"
 
-repository = "https://github.com/caassien/apfsquarry"
+repository = "https://github.com/mwqcodex/apfsquarry"
 
 license = "Apache-2.0"
 

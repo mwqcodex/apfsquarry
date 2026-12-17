@@ -1,5 +1,5 @@
 import {
-  "caassien/apfsquarry" @lib,
+  "mwqcodex/apfsquarry" @lib,
   "moonbitlang/core/env",
   "moonbitlang/x/fs",
 }
