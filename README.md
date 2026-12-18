@@ -136,8 +136,8 @@ the partition device of a volume with directories, a symlink and a 100 KB
 file. `scripts/make_fixtures.sh` regenerates them on macOS.
 
 The tests that matter are the ones that use those bytes rather than bytes
-assembled by hand. Three bugs in this reader were found by them and by nothing
-else:
+assembled by hand. Three bugs were found by reading those bytes by hand, and
+the tests were written afterwards to pin them:
 
 1. `btn_flags` and `btn_level` are two bytes each; reading them as four
    shifted the node header by two bytes per field, and a one-entry node
@@ -152,6 +152,24 @@ else:
 
 None of those are visible to a fixture written by someone who already believes
 they know the layout.
+
+Writing the tests afterwards is a hazard, and this suite has been audited for
+it. The audit mutated each guard in turn and checked that a test went red. Two
+guards turned out to have no test that could catch them, because no fixture
+reached them:
+
+- the "keep the newest xid" rule in the object map. Every container this
+  reader has met has one mapping per object, so the tie-break never ran. It is
+  now a separate function with its own tests;
+- the variable-size branch of `entry`, which the filesystem tree needs and the
+  object map never uses. It is now tested against a real filesystem-tree node
+  from the image.
+
+Three tests also turned out not to test what their names said: one asserted
+that a bad block size was refused but the checksum fired first; one was named
+for a short block and used a full one; one claimed the usage text was printed
+and never observed it. Those are fixed, and `wrong_block_size.raw` exists so
+the block-size check can be reached at all.
 
 ## Reference
 

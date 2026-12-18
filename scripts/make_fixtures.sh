@@ -36,6 +36,7 @@ cleanup_dev=""
 trap 'rm -rf "$work"; [ -n "$cleanup_dev" ] && hdiutil detach "$cleanup_dev" -force -quiet || true' EXIT
 
 make_fresh() {
+  local dest="${1:-$out}"
   local img="$work/fresh.dmg"
   hdiutil create -size 8m -fs APFS -volname Fixture -o "$img" -quiet
   # Whole-disk image: a GPT followed by the APFS partition.
@@ -43,13 +44,14 @@ make_fresh() {
   local dev
   dev=$(hdiutil attach -nomount -readonly "$img" | head -1 | awk '{print $1}')
   cleanup_dev="$dev"
-  dd if="$dev" of="$out/fresh.raw" bs=1m 2>/dev/null
+  dd if="$dev" of="$dest/fresh.raw" bs=1m 2>/dev/null
   hdiutil detach "$dev" -force -quiet
   cleanup_dev=""
-  echo "wrote fresh.raw ($(wc -c < "$out/fresh.raw") bytes)"
+  echo "wrote fresh.raw ($(wc -c < "$dest/fresh.raw") bytes)"
 }
 
 make_populated() {
+  local dest="${1:-$out}"
   local img="$work/populated.dmg"
   hdiutil create -size 16m -fs APFS -volname Pop -o "$img" -quiet
   # Bare container: the partition device, with no GPT in front. The mount
@@ -73,43 +75,85 @@ make_populated() {
   ln -s a.txt "$vol/link"
   sync
   diskutil unmount "$vol" >/dev/null
-  dd if="$dev" of="$out/populated.raw" bs=1m 2>/dev/null
-  hdiutil detach "$dev" -force -quiet
+  # Read the whole disk, not the partition device: a partition slice comes
+  # back empty on some macOS versions once the volume is unmounted, and the
+  # point of this fixture is that the container sits at byte zero, which the
+  # whole-disk read of a single-partition image gives.
+  local whole="${dev%%s[0-9]*}"
+  dd if="$whole" of="$dest/populated.raw" bs=1m 2>/dev/null
+  hdiutil detach "$whole" -force -quiet
   cleanup_dev=""
-  echo "wrote populated.raw ($(wc -c < "$out/populated.raw") bytes)"
+  echo "wrote populated.raw ($(wc -c < "$dest/populated.raw") bytes)"
+}
+
+# Two fixtures are not images macOS would ever write: they are `populated.raw`
+# with one field changed and the block's checksum recomputed. They exist to
+# reach checks the pristine images cannot - a container with two occupied
+# volume slots, and a superblock whose block size disagrees with the reader's.
+#
+# Each one has to be a *valid* block, or the reader rejects it for the wrong
+# reason and the test passes without testing anything. That is why the
+# checksum is solved rather than left stale: see `fix_block_checksum`.
+make_crafted() {
+  local dest="${1:-$out}"
+  python3 "$here/make_crafted.py" "$dest"
+}
+
+refusal() {
+  local img="$1"
+  ( cd "$root" && moon run cmd/main -- "$img" 2>&1 \
+      | grep -oE 'apfsquarry: .*' | head -1 )
 }
 
 describe() {
   local img="$1"
-  moon run cmd/main -- "$img" 2>/dev/null | grep -E 'volume [0-9]+:|files:|directories:'
+  # Run from the module root: `moon run cmd/main` resolves relative to the
+  # project, and `--check` calls this from a scratch directory.
+  ( cd "$root" && moon run cmd/main -- "$img" 2>/dev/null \
+      | grep -E 'volume [0-9]+:|files:|directories:' )
 }
 
 if [ "${1:-}" = "--check" ]; then
-  # The fixtures cannot be reproduced byte-for-byte - every APFS superblock
+  # The images cannot be reproduced byte-for-byte - every APFS superblock
   # carries a UUID and a transaction id - so what is checked is that the
   # committed fixtures still describe the same volumes as a freshly made one.
+  # The two crafted fixtures are checked the same way, from the fresh
+  # populated image, since that is what they are derived from.
   echo "checking that the committed fixtures are still structurally current"
-  make_fresh >/dev/null
-  make_populated >/dev/null
-  for name in fresh populated; do
-    committed=$(describe "$out/$name.raw")
-    fresh=$(describe "$work/$name.check.raw" 2>/dev/null || true)
-    if [ -z "$fresh" ]; then
-      echo "  $name: could not describe the regenerated image, skipping"
+  mkdir -p "$work/regen"
+  make_fresh "$work/regen" >/dev/null
+  make_populated "$work/regen" >/dev/null
+  python3 "$here/make_crafted.py" "$work/regen" >/dev/null
+  failed=0
+  for name in fresh populated two_slots wrong_block_size; do
+    # `wrong_block_size.raw` is meant to be rejected, so what is compared is
+    # the refusal message rather than a volume listing.
+    if [ "$name" = "wrong_block_size" ]; then
+      committed=$(refusal "$out/$name.raw")
+      regen=$(refusal "$work/regen/$name.raw" 2>/dev/null || true)
+    else
+      committed=$(describe "$out/$name.raw")
+      regen=$(describe "$work/regen/$name.raw" 2>/dev/null || true)
+    fi
+    if [ -z "$regen" ]; then
+      echo "  $name: could not describe the regenerated image" >&2
+      failed=1
       continue
     fi
-    if [ "$committed" != "$fresh" ]; then
+    if [ "$committed" != "$regen" ]; then
       echo "  $name: the committed fixture no longer matches a fresh image" >&2
-      echo "  committed: $committed" >&2
-      echo "  fresh:     $fresh" >&2
-      exit 1
+      echo "    committed: $committed" >&2
+      echo "    regen:     $regen" >&2
+      failed=1
+      continue
     fi
     echo "  $name: ok"
   done
-  exit 0
+  exit "$failed"
 fi
 
 mkdir -p "$out"
 make_fresh
 make_populated
+make_crafted
 echo "done"

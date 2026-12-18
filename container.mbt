@@ -343,9 +343,11 @@ fn Container::search_map(
       let vc = Cursor::new(val.to_owned())
       let _flags = vc.u32("omap_val.flags")
       let _size = vc.u32("omap_val.size")
-      let paddr = vc.u64("omap_val.paddr").reinterpret_as_int64() // Keep the entry with the highest xid: an object that has been
-      // rewritten more than once appears more than once.
-      if paddr != 0L && (best_paddr == -1L || kxid > best_xid) {
+      let paddr = vc.u64("omap_val.paddr").reinterpret_as_int64()
+      // An object that has been rewritten appears more than once, once per
+      // transaction that touched it. The winner is the highest `xid`, which
+      // is the version a filesystem counter would see.
+      if pick_newer(best_paddr, best_xid, paddr, kxid) {
         best_paddr = paddr
         best_xid = kxid
       }
@@ -373,4 +375,29 @@ pub fn Container::volume(
   let oid = self.fs_oids[index]
   let block = self.read_virtual(oid)
   parse_volume(block, self)
+}
+
+///|
+/// Whether a newly found object-map entry supersedes the best one so far.
+///
+/// Pulled out of `search_map` because the rule cannot be exercised through an
+/// image: every container this reader has met has one entry per object, so
+/// the tie-break never runs. A rule that no input can reach is a rule nobody
+/// has checked, so it is tested directly.
+///
+/// An entry with `paddr` zero is a hole - the object was deleted in that
+/// transaction - and a later mapping must not let the zero win.
+fn pick_newer(
+  best_paddr : Int64,
+  best_xid : UInt64,
+  paddr : Int64,
+  xid : UInt64,
+) -> Bool {
+  if paddr == 0L {
+    return false
+  }
+  if best_paddr == -1L {
+    return true
+  }
+  xid > best_xid
 }

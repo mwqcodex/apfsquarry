@@ -141,7 +141,11 @@ fn main {
 }
 
 ///|
-test "usage is printed when no path is given" {
+test "no arguments leaves the path empty" {
+  // `main` prints the usage text when the path is empty or `--help` was
+  // given. What this checks is the parse: an empty path and no help flag.
+  // The previous name claimed the usage *was printed*, which the test never
+  // observed - the printing is in `main`, which no test drives.
   let o = parse_args(["moon"]) catch {
     _ => fail("an empty argument list is valid")
   }

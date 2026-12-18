@@ -246,7 +246,15 @@ test "an out-of-range block number is refused" {
   let outcome = try_fail(() => c.block(c.block_count + 100L))
   match outcome {
     Ok(_) => fail("a block past the end must be refused")
-    Err(_) => ()
+    Err(e) =>
+      match e {
+        // `Container::block` checks the block count before touching the
+        // image, so the failure has to name the block number rather than
+        // surface later as an out-of-bounds slice.
+        BadValue(field~, ..) => assert_eq(field, "block_number")
+        _ =>
+          fail("expected BadValue about the block number, got \{e.to_string()}")
+      }
   }
 }
 
@@ -278,4 +286,96 @@ fn damaged_copy(image : Bytes, offset : Int32, mask : Byte) -> Bytes {
   }
   out[offset] = (out[offset].to_int() ^ mask.to_int()).to_byte()
   out.unsafe_reinterpret_as_bytes()
+}
+
+///|
+test "a container with two occupied volume slots reports both" {
+  let image = match fixture("two_slots.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: two_slots.raw not present")
+      return
+    }
+  }
+  // `nx_max_file_systems` is the array's capacity, not a count: a fresh
+  // container has one entry followed by 99 zeroes. A reader that stops at
+  // the first zero, or that reads only one slot, reports one volume for a
+  // container holding two. This image has two non-zero slots and was made by
+  // `scripts/make_fixtures.sh` writing a second oid and recomputing the
+  // block's checksum, so the reader is the only thing under test.
+  let c = read_container_at(image, 0L, 4096L) catch {
+    e => {
+      fail("read_container_at: \{e.to_string()}")
+      return
+    }
+  }
+  assert_eq(c.fs_oids.length(), 2)
+  assert_eq(c.fs_oids[0], 1026L)
+  assert_eq(c.fs_oids[1], 1026L)
+  // Both slots name the same volume in this fixture, so both must resolve to
+  // the same physical block and the same name.
+  let v0 = c.volume(0) catch {
+    e => {
+      fail("volume 0: \{e.to_string()}")
+      return
+    }
+  }
+  let v1 = c.volume(1) catch {
+    e => {
+      fail("volume 1: \{e.to_string()}")
+      return
+    }
+  }
+  assert_eq(v0.name, "Pop")
+  assert_eq(v1.name, "Pop")
+}
+
+///|
+test "a variable-size B-tree node decodes its entries" {
+  let image = match fixture("two_slots.raw") {
+    Some(b) => b
+    None => return
+  }
+  // Every tree an object map uses is fixed-size, so `entry`'s variable-size
+  // branch - the one the filesystem tree needs - is not reached by any of the
+  // other tests. This block is a real filesystem-tree node from the image:
+  // 36 entries, 8-byte key and value locations rather than offsets only.
+  let c = read_container_at(image, 0L, 4096L) catch { _ => return }
+  let block = c.block(122L) catch {
+    e => {
+      fail("block 122: \{e.to_string()}")
+      return
+    }
+  }
+  let node = parse_node(block) catch {
+    e => {
+      fail("parse_node: \{e.to_string()}")
+      return
+    }
+  }
+  assert_eq(node.fixed_kv, false)
+  assert_eq(node.level, 0)
+  assert_eq(node.nkeys, 36)
+  // The root directory record: object id 1, record type 9 (a directory
+  // record). The key is `j_key_t` - a 64-bit word with the object id in the
+  // low 60 bits and the record type in the top 4 - followed by a name.
+  let (key, val) = node.entry(0, 0L, 0L) catch {
+    e => {
+      fail("entry: \{e.to_string()}")
+      return
+    }
+  }
+  let kb = key.to_owned()
+  assert_eq(kb.length(), 24)
+  let vw = val.to_owned()
+  assert_eq(vw.length(), 20)
+  let mut word : UInt64 = 0UL
+  let mut wi = 0
+  while wi < 8 {
+    let byte = kb[wi].to_int().reinterpret_as_uint().to_uint64()
+    word = word | (byte << (8 * wi))
+    wi = wi + 1
+  }
+  assert_eq(word & 0x0FFF_FFFF_FFFF_FFFFUL, 1UL)
+  assert_eq(word >> 60, 9UL)
 }

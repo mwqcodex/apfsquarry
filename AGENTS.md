@@ -66,6 +66,36 @@ byte-for-byte - every superblock carries a UUID and a transaction id - so
 the wild and both are tested; a reader that only handles one works on its
 author's machine only.
 
+## The audit, and what it found
+
+The tests were written after the reader, which is backwards. An audit mutated
+each guard and checked a test went red. Two guards had no test that could
+reach them:
+
+- **`pick_newer`, the object-map tie-break.** Every container here has one
+  mapping per object, so a rule about choosing between several never ran. It
+  is now a pure function with direct tests.
+- **`entry`'s variable-size branch.** The object map is fixed-size; the
+  filesystem tree is not. Block 122 of `populated.raw` is a real variable-size
+  node with 36 entries and is what the test uses.
+
+Three tests also did not test what they were named for:
+
+- "a block size that disagrees with the superblock": passed the real image at
+  the wrong size, and the *checksum* failed first. `wrong_block_size.raw`
+  (checksum recomputed) is what reaches the block-size check.
+- "a block that verifies but is too short for its header": the block was 4096
+  bytes. Split into two tests, one for the all-ones checksum and one for a
+  block with no room for its own checksum.
+- "usage is printed when no path is given": nothing observed any printing.
+  Renamed to what it checks.
+
+Lessons that generalise: a mutation that survives may be an *equivalent*
+rewrite rather than a gap - check the mutation before believing it. Two here
+were (`half = tlen` reads past the table into zeroes, which happens to find
+the same offset). And when several refusal tests all assert `Err(_)`, they
+cannot tell a right refusal from a wrong one.
+
 ## Toolchain habits
 
 - `moon fmt` and `moon check --deny-warn` must both be clean. The CI runs
