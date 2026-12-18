@@ -9,6 +9,7 @@
 struct Options {
   path : String
   usage : Bool
+  list : Bool
 }
 
 ///|
@@ -16,11 +17,14 @@ struct Options {
 fn parse_args(args : Array[String]) -> Options raise Error {
   let mut path = ""
   let mut usage = false
+  let mut list = false
   let mut i = 1
   while i < args.length() {
     let a = args[i]
     if a == "-h" || a == "--help" {
       usage = true
+    } else if a == "-l" || a == "--list" {
+      list = true
     } else if a.has_prefix("-") {
       raise Failure("unknown option: \{a}")
     } else if path == "" {
@@ -30,7 +34,7 @@ fn parse_args(args : Array[String]) -> Options raise Error {
     }
     i = i + 1
   }
-  { path, usage, }
+  { path, usage, list, }
 }
 
 ///|
@@ -38,7 +42,9 @@ fn parse_args(args : Array[String]) -> Options raise Error {
 fn usage() -> Unit {
   println("apfsquarry - read an APFS image without mounting it")
   println("")
-  println("usage: moon run cmd/main -- <image>")
+  println("usage: moon run cmd/main -- [-l] <image>")
+  println("")
+  println("  -l, --list   list every directory entry in the volume")
   println("")
   println("Prints the container, its volumes, and for each volume the record")
   println("counts it records. An image may be a bare container or a whole-disk")
@@ -46,7 +52,7 @@ fn usage() -> Unit {
 }
 
 ///|
-fn run(path : String) -> Unit raise Error {
+fn run(path : String, list : Bool) -> Unit raise Error {
   let image = @fs.read_file_to_bytes(path) catch {
     _ => raise Failure("cannot read \{path}")
   }
@@ -73,10 +79,45 @@ fn run(path : String) -> Unit raise Error {
         println("  encrypted:   \{v.encrypted}")
         println("  case-insensitive: \{v.case_insensitive}")
         println("  fs tree oid: \{v.root_tree_oid}")
+        if list {
+          print_tree(v)
+        }
       }
       Err(msg) => println("volume \{i}: \{msg}")
     }
     i = i + 1
+  }
+}
+
+///|
+/// Prints every entry in the volume, grouped by parent inode.
+///
+/// Grouped rather than as a full path tree: APFS stores no paths, only
+/// `(parent inode, name)` pairs, and turning those into paths is a walk from
+/// the root that the caller can do. Printing the parent makes that possible
+/// and keeps the output honest about what the format actually holds.
+fn print_tree(v : @lib.Volume) -> Unit {
+  let fs = v.file_system() catch {
+    e => {
+      println("  entries: \{e.to_string()}")
+      return
+    }
+  }
+  let entries = fs.entries() catch {
+    e => {
+      println("  entries: \{e.to_string()}")
+      return
+    }
+  }
+  println("  entries: \{entries.length()}")
+  for e in entries {
+    let kind = match e.kind {
+      File => "f"
+      Directory => "d"
+      Symlink => "l"
+      Other(_) => "?"
+    }
+    println("    \{e.parent}/\{e.name}  \{kind}  inode \{e.file_id}")
   }
 }
 
@@ -135,7 +176,7 @@ fn main {
     usage()
     return
   }
-  run(opts.path) catch {
+  run(opts.path, opts.list) catch {
     e => println("apfsquarry: \{e.to_string()}")
   }
 }

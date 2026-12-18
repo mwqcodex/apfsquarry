@@ -96,6 +96,42 @@ were (`half = tlen` reads past the table into zeroes, which happens to find
 the same offset). And when several refusal tests all assert `Err(_)`, they
 cannot tell a right refusal from a wrong one.
 
+## The value-offset bug, and why it hid
+
+`voff` is measured backward from the end of the value area to the **start** of
+the value; the value extends forward from there. It is *not* the distance to
+the end, so subtracting `vlen` as well lands one record late.
+
+That wrong version shipped and passed every test, because the tests only
+checked key bytes and key lengths. The neighbouring record decodes as a struct
+with plausible numbers in every field: `paddr` came out as 68719476752 instead
+of 131, `file_id` as 8386114176404160524 instead of 3. Nothing was out of
+range, so nothing raised.
+
+The lesson is not "check the value too" - it is that a test asserting a
+*length* cannot catch a positioning error, because a record read one byte off
+is still the same length. Assert a field whose value is independently known:
+`file_id == 3` is `PRIV_DIR_INO_NUM`, `paddr == 131` is the block that holds
+the tree.
+
+## The volume object map is not implemented
+
+`apsb_root_tree_oid` is a virtual id resolved through the **volume's** map,
+which is not the container's. The `apsb_omap_oid` values in real images
+(`0x4000000240000002`) do not resolve through the container map, so this
+reader does not know where the volume map lives. `newest_fs_tree` scans the
+container for `FSTREE` nodes and takes the highest `xid`.
+
+That is a stand-in, and it is weaker in three ways worth remembering:
+
+- it returns the newest tree in the container, which may belong to another
+  volume in a multi-volume container;
+- it returns a tree the volume has abandoned, if a newer one exists elsewhere;
+- it costs a full container scan per call.
+
+Replacing it is the single highest-value change left: follow
+`apsb_omap_oid` -> volume omap -> `apsb_root_tree_oid`.
+
 ## Toolchain habits
 
 - `moon fmt` and `moon check --deny-warn` must both be clean. The CI runs

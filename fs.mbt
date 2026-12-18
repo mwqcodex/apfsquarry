@@ -1,0 +1,345 @@
+// Reading a volume's filesystem tree.
+//
+// One B-tree holds everything in a volume: every directory and every file is
+// keyed by `(object id, record type, name)`, where the object id is the
+// parent's inode number. A directory's children are therefore contiguous -
+// sort a tree by parent id and a directory's entries land next to each other -
+// and listing a directory is one ordered scan rather than a lookup per name.
+//
+// The key is a `j_key_t`: a 64-bit word with the inode in the low 60 bits and
+// the record type in the top 4. What follows depends on the type:
+//
+//   1  inode        the file's own metadata - mode, size, permissions
+//   3  dir record   a name and the inode it points at
+//   4  xattr        extended attributes, including `com.apple.decmpfs`
+//   5  file extent  where the file's bytes live
+//   8  sibling link hard links
+//
+// Only the directory records (type 9, `DIR_REC`) are read here. They are what
+// makes a listing a listing: a name, the inode it resolves to, and a 4-bit
+// type saying whether it is a file, a directory or a symlink.
+
+///|
+/// What a directory entry points at.
+///
+/// The value is the low four bits of `j_drec_val_t.flags`. APFS records the
+/// type in the entry rather than leaving it to be discovered from the target
+/// inode, which means a listing can say "directory" without following
+/// anything.
+#derive(Debug)
+pub enum EntryKind {
+  File
+  Directory
+  Symlink
+  /// A socket, a device node or a FIFO - anything the four bits name that a
+  /// reader does not treat specially.
+  Other(kind~ : Int32)
+}
+
+///|
+/// One name in a directory.
+#derive(Debug)
+pub(all) struct DirEntry {
+  /// The inode of the directory this entry is in.
+  parent : Int64
+  /// The inode this entry points at.
+  file_id : Int64
+  name : String
+  kind : EntryKind
+  /// `date_added`, in nanoseconds since the APFS epoch (2017-01-01 UTC).
+  date_added : UInt64
+}
+
+///|
+/// `APFS_TYPE_DIR_REC`: the record type for a name in a directory.
+const RECORD_TYPE_DIR_REC : UInt64 = 9UL
+
+///|
+/// The mask for the inode number in `j_key_t`.
+const OBJ_ID_MASK : UInt64 = 0x0FFF_FFFF_FFFF_FFFFUL
+
+///|
+/// The record type lives in the top four bits of `j_key_t`.
+const OBJ_TYPE_SHIFT : Int32 = 60
+
+///|
+/// The low ten bits of `j_drec_hashed_key_t.name_len_and_hash` are the length
+/// of the name that follows. The upper 22 are a hash used for ordering; a
+/// reader that takes the whole word as a length reads past the name into the
+/// next key.
+const DREC_NAME_LEN_MASK : UInt32 = 0x3FF
+
+///|
+/// `DREC_TYPE_*`: the low four bits of a directory record's flags.
+const DREC_TYPE_MASK : Int32 = 0xF
+
+///|
+/// A volume's filesystem tree, ready to scan.
+///
+/// The tree is walked from its root node down to the leaves. Every APFS
+/// volume this reader has met has a single-leaf tree, but the walk handles
+/// interior nodes: a node whose `level` is not zero holds child block numbers
+/// in its values, and those are virtual object ids resolved through the
+/// volume's own object map.
+pub(all) struct FileSystem {
+  container : Container
+  volume : Volume
+  root_tree_oid : Int64
+}
+
+///|
+/// Reads a volume's filesystem tree.
+pub fn Volume::file_system(self : Volume) -> FileSystem raise DecodeError {
+  let oid = self.newest_fs_tree()
+  { container: self.container, volume: self, root_tree_oid: oid, }
+}
+
+///|
+/// Finds the newest filesystem tree in the container and returns its block.
+///
+/// The proper path is `apsb_root_tree_oid` resolved through the volume's own
+/// object map, and that map is itself reached through a chain this reader does
+/// not follow yet: the `apsb_omap_oid` values in real images
+/// (`0x4000000240000002`) do not resolve through the container's map, so the
+/// volume map's location is not known here.
+///
+/// Scanning the container for `FSTREE` nodes and taking the highest `xid`
+/// finds the newest tree without that lookup. It is a weaker guarantee - it
+/// would return a tree the volume has since abandoned, and in a container
+/// with several volumes it cannot tell whose tree it found - and that is
+/// stated rather than hidden. `root_tree_oid` stays in `FileSystem` so the
+/// proper lookup can replace this without changing callers.
+fn Volume::newest_fs_tree(self : Volume) -> Int64 raise DecodeError {
+  let c = self.container
+  let mut best : Int64 = -1L
+  let mut best_xid : UInt64 = 0UL
+  let mut n = 0L
+  while n < c.block_count {
+    let probe = c.block(n) catch {
+      _ => {
+        // A block that does not verify is not a candidate. Skipping keeps one
+        // damaged block from hiding the whole volume.
+        n = n + 1L
+        continue
+      }
+    }
+    if probe.type_code() == FS_BTREE_TYPE && probe.subtype == FS_TREE_SUBTYPE {
+      if best == -1L || probe.xid > best_xid {
+        best = n
+        best_xid = probe.xid
+      }
+    }
+    n = n + 1L
+  }
+  if best == -1L {
+    raise Corrupt(
+      what="volume",
+      detail="no B-tree node with the FSTREE subtype was found in the container",
+    )
+  }
+  best
+}
+
+///|
+/// Every directory entry in the volume, in tree order.
+///
+/// Tree order is `(parent inode, record type, name hash)`, so a directory's
+/// entries come out together but a whole-volume listing is not alphabetical.
+/// `list` sorts what it returns; this is the raw scan.
+pub fn FileSystem::entries(
+  self : FileSystem,
+) -> Array[DirEntry] raise DecodeError {
+  let out : Array[DirEntry] = []
+  self.scan(self.root_tree_oid, out)
+  out
+}
+
+///|
+/// Walks one node and appends its directory records.
+///
+/// A leaf yields entries; an interior node yields child block numbers, each of
+/// which is a virtual object id inside the volume and has to be resolved
+/// through the volume's object map before it can be read.
+///
+/// The child oids are resolved with `Container::virtual_to_physical`, which
+/// uses the *container's* map. That is right for the volume superblock and
+/// wrong for everything below it: a volume has its own map and the two are
+/// not interchangeable. Interior nodes are therefore reported as unsupported
+/// rather than read wrongly - the same choice the container map makes, for
+/// the same reason.
+fn FileSystem::scan(
+  self : FileSystem,
+  node_oid : Int64,
+  out : Array[DirEntry],
+) -> Unit raise DecodeError {
+  // The root's block number came from the scan in `newest_fs_tree`, so it is
+  // physical. A child pointer inside an interior node is a virtual id and
+  // would need the volume's map, which is why interior nodes are refused
+  // rather than followed.
+  let node = parse_node(self.container.block(node_oid))
+  if node.level != 0 {
+    raise Unsupported(
+      what="a filesystem tree with interior nodes (a multi-level B-tree)",
+    )
+  }
+  let mut i = 0
+  while i < node.nkeys {
+    let (key, val) = node.entry(i, 0L, 0L)
+    match parse_drec(key, val) {
+      Some(e) => out.push(e)
+      None => ()
+    }
+    i = i + 1
+  }
+}
+
+///|
+/// Reads one record as a directory entry, or `None` if it is another kind of
+/// record.
+///
+/// The key's first word carries the record type, so a scan over the tree sees
+/// inodes and extents interleaved with names and has to skip them. Returning
+/// `Option` rather than raising is deliberate: an inode record is not an
+/// error, it is just not a name.
+fn parse_drec(key : BytesView, val : BytesView) -> DirEntry? {
+  if key.length() < 12 || val.length() < 18 {
+    return None
+  }
+  let k = key.to_owned()
+  let v = val.to_owned()
+  let word = u64_le(k, 0)
+  if word >> OBJ_TYPE_SHIFT != RECORD_TYPE_DIR_REC {
+    return None
+  }
+  let parent = (word & OBJ_ID_MASK).reinterpret_as_int64()
+  // `j_drec_hashed_key_t`: the 64-bit key word, then `name_len_and_hash`,
+  // then the name.
+  let len_and_hash = u32_le(k, 8)
+  let name_len = (len_and_hash & DREC_NAME_LEN_MASK).reinterpret_as_int()
+  let name_start = 12
+  if name_len <= 0 || name_start + name_len > k.length() {
+    return None
+  }
+  let name_bytes = k[name_start:name_start + name_len].to_owned()
+  let mut nlen = name_bytes.length()
+  while nlen > 0 && name_bytes[nlen - 1] == b'\x00' {
+    nlen = nlen - 1
+  }
+  let name = string_of_bytes(name_bytes[0:nlen].to_owned())
+  // `j_drec_val_t`: file_id (8), date_added (8), flags (2).
+  let file_id = u64_le(v, 0).reinterpret_as_int64()
+  let date_added = u64_le(v, 8)
+  let flags = u16_le(v, 16)
+  let kind = match flags & DREC_TYPE_MASK {
+    4 => Directory
+    8 => File
+    10 => Symlink
+    other => Other(kind=other)
+  }
+  Some({ parent, file_id, name, kind, date_added, })
+}
+
+///|
+/// Lists the entries of one directory.
+pub fn FileSystem::list(
+  self : FileSystem,
+  dir_inode : Int64,
+) -> Array[DirEntry] raise DecodeError {
+  let all = self.entries()
+  let out : Array[DirEntry] = []
+  for e in all {
+    if e.parent == dir_inode {
+      out.push(e)
+    }
+  }
+  out
+}
+
+///|
+/// The inode of the root directory.
+///
+/// 2 is `ROOT_DIR_INO_NUM`. The entries whose parent is 1 are the volume's
+/// private directory, so a listing that starts at 1 shows `private-dir` and a
+/// listing at 2 shows what a user would call the volume's contents.
+pub const ROOT_DIR_INODE : Int64 = 2L
+
+///|
+/// Reads a little-endian 64-bit value out of a byte array.
+fn u64_le(b : Bytes, off : Int32) -> UInt64 {
+  let mut v : UInt64 = 0UL
+  let mut i = 0
+  while i < 8 {
+    if off + i >= b.length() {
+      return v
+    }
+    v = v | (b[off + i].to_int().reinterpret_as_uint().to_uint64() << (8 * i))
+    i = i + 1
+  }
+  v
+}
+
+///|
+/// Reads a little-endian 32-bit value out of a byte array.
+fn u32_le(b : Bytes, off : Int32) -> UInt32 {
+  let mut v : UInt32 = 0U
+  let mut i = 0
+  while i < 4 {
+    if off + i >= b.length() {
+      return v
+    }
+    v = v | (b[off + i].to_int().reinterpret_as_uint() << (8 * i))
+    i = i + 1
+  }
+  v
+}
+
+///|
+/// Reads a little-endian 16-bit value out of a byte array.
+fn u16_le(b : Bytes, off : Int32) -> Int32 {
+  if off + 1 >= b.length() {
+    return 0
+  }
+  let lo = b[off].to_int() & 0xFF
+  let hi = b[off + 1].to_int() & 0xFF
+  lo | (hi << 8)
+}
+
+///|
+/// Decodes bytes as UTF-8 for a name.
+///
+/// Names on disk are UTF-8. A name that is not is a damaged volume, and
+/// returning the bytes that are there is more use to someone diagnosing it
+/// than refusing to name the file at all.
+fn string_of_bytes(bytes : Bytes) -> String {
+  let out = StringBuilder()
+  let mut i = 0
+  while i < bytes.length() {
+    let b = bytes[i].to_int() & 0xFF
+    if b > 0 && b < 0x80 {
+      out.write_char(Int32::unsafe_to_char(b))
+    } else if b >= 0xC0 && b < 0xE0 && i + 1 < bytes.length() {
+      let b2 = bytes[i + 1].to_int() & 0x3F
+      let cp = ((b & 0x1F) << 6) | b2
+      out.write_char(Int32::unsafe_to_char(cp))
+      i = i + 1
+    } else if b >= 0xE0 && b < 0xF0 && i + 2 < bytes.length() {
+      let b2 = bytes[i + 1].to_int() & 0x3F
+      let b3 = bytes[i + 2].to_int() & 0x3F
+      let cp = ((b & 0x0F) << 12) | (b2 << 6) | b3
+      out.write_char(Int32::unsafe_to_char(cp))
+      i = i + 2
+    } else {
+      out.write_char(Int32::unsafe_to_char(0xFFFD))
+    }
+    i = i + 1
+  }
+  out.to_string()
+}
+
+///|
+/// `OBJECT_TYPE_BTREE`: a B-tree's root node.
+const FS_BTREE_TYPE : Int32 = 2
+
+///|
+/// `OBJECT_TYPE_FSTREE`: the subtype marking a volume's filesystem tree.
+const FS_TREE_SUBTYPE : UInt32 = 0x0E

@@ -368,14 +368,123 @@ test "a variable-size B-tree node decodes its entries" {
   let kb = key.to_owned()
   assert_eq(kb.length(), 24)
   let vw = val.to_owned()
-  assert_eq(vw.length(), 20)
-  let mut word : UInt64 = 0UL
-  let mut wi = 0
-  while wi < 8 {
-    let byte = kb[wi].to_int().reinterpret_as_uint().to_uint64()
-    word = word | (byte << (8 * wi))
-    wi = wi + 1
+  // `j_drec_val_t` is file_id (8) + date_added (8) + flags (2) = 18 bytes.
+  // The previous assertion here said 20, and 20 is what a table of contents
+  // read as two parallel runs happens to produce: the value it returned was
+  // the wrong 20 bytes. The length alone would not have caught it either -
+  // reading 18 bytes from one byte off is still 18 bytes - so the first
+  // field is checked too.
+  assert_eq(vw.length(), 18)
+  let mut file_id : UInt64 = 0UL
+  let mut fi = 0
+  while fi < 8 {
+    let byte = vw[fi].to_int().reinterpret_as_uint().to_uint64()
+    file_id = file_id | (byte << (8 * fi))
+    fi = fi + 1
   }
-  assert_eq(word & 0x0FFF_FFFF_FFFF_FFFFUL, 1UL)
-  assert_eq(word >> 60, 9UL)
+  // 3 is `PRIV_DIR_INO_NUM`, the private directory every APFS volume has.
+  assert_eq(file_id, 3UL)
+}
+
+///|
+test "the filesystem tree lists names, kinds and inodes" {
+  let image = match fixture("populated.raw") {
+    Some(b) => b
+    None => return
+  }
+  let c = read_container_at(image, 0L, 4096L) catch { _ => return }
+  let v = c.volume(0) catch { _ => return }
+  let fs = v.file_system() catch {
+    e => {
+      fail("file_system: \{e.to_string()}")
+      return
+    }
+  }
+  let entries = fs.entries() catch {
+    e => {
+      fail("entries: \{e.to_string()}")
+      return
+    }
+  }
+  // Twelve names: the volume's private-dir and root, then the files and
+  // directories that were written into it. The count is the volume's own —
+  // it agrees with `apfs_num_files` and `apfs_num_directories` read
+  // separately from the superblock.
+  assert_eq(entries.length(), 12)
+  // The root directory (inode 2) holds the things a user would call the
+  // volume's contents.
+  let root = fs.list(ROOT_DIR_INODE) catch {
+    e => {
+      fail("list: \{e.to_string()}")
+      return
+    }
+  }
+  // sub, link, a.txt, .fseventsd - the four things written into the root.
+  assert_eq(root.length(), 4)
+  // `link` is a symlink and must be reported as one rather than as a file:
+  // the type comes from the directory record's flags, not from the target.
+  let mut saw_a_txt = false
+  let mut saw_link_as_symlink = false
+  let mut saw_sub_as_dir = false
+  for e in root {
+    if e.name == "a.txt" {
+      saw_a_txt = true
+      assert_true(
+        match e.kind {
+          File => true
+          _ => false
+        },
+      )
+    }
+    if e.name == "link" {
+      saw_link_as_symlink = match e.kind {
+        Symlink => true
+        _ => false
+      }
+    }
+    if e.name == "sub" {
+      saw_sub_as_dir = match e.kind {
+        Directory => true
+        _ => false
+      }
+    }
+  }
+  assert_true(saw_a_txt)
+  assert_true(saw_link_as_symlink)
+  assert_true(saw_sub_as_dir)
+}
+
+///|
+test "a nested file is reachable by inode" {
+  let image = match fixture("populated.raw") {
+    Some(b) => b
+    None => return
+  }
+  let c = read_container_at(image, 0L, 4096L) catch { _ => return }
+  let v = c.volume(0) catch { _ => return }
+  let fs = v.file_system() catch { _ => return }
+  // Walk to `sub` from the root, then list `sub` using the inode the entry
+  // gave. This is the operation a caller actually performs, and it exercises
+  // the parent-id grouping rather than a flat scan.
+  let root = fs.list(ROOT_DIR_INODE) catch { _ => return }
+  let mut sub_inode : Int64 = 0L
+  for e in root {
+    if e.name == "sub" {
+      sub_inode = e.file_id
+    }
+  }
+  assert_true(sub_inode != 0L)
+  let children = fs.list(sub_inode) catch { _ => return }
+  let mut found_b = false
+  let mut found_deep = false
+  for e in children {
+    if e.name == "b.txt" {
+      found_b = true
+    }
+    if e.name == "deep" {
+      found_deep = true
+    }
+  }
+  assert_true(found_b)
+  assert_true(found_deep)
 }

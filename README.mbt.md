@@ -13,7 +13,7 @@ that does it today is either macOS-only (`diskutil`, `hdiutil`) or a FUSE
 driver with a C++ dependency. This is neither.
 
 ```
-$ moon run cmd/main -- internal/fixtures/fresh.raw
+$ moon run cmd/main -- --list internal/fixtures/populated.raw
 internal/fixtures/fresh.raw: 8388608 bytes
 container at byte 20480
   block size:  4096
@@ -21,13 +21,24 @@ container at byte 20480
   next xid:    3
   volumes:     1
 
-volume 0: Fixture
+volume 0: Pop
   oid:         1026
-  files:       16
-  directories: 0
+  files:       26
+  directories: 6
   encrypted:   false
   case-insensitive: true
-  fs tree oid: 85
+  fs tree oid: 138
+  entries: 12
+    1/private-dir  d  inode 3
+    1/root  d  inode 2
+    2/sub  d  inode 18
+    2/link  l  inode 23
+    2/a.txt  f  inode 20
+    2/.fseventsd  d  inode 16
+    16/fseventsd-uuid  f  inode 17
+    18/deep  d  inode 19
+    18/b.txt  f  inode 21
+    19/big.bin  f  inode 22
 ```
 
 ## What it reads
@@ -44,6 +55,11 @@ volume 0: Fixture
 - **Volumes**: `APSB` superblock, name, file and directory counts, encryption
   and case-sensitivity flags, and the virtual object ids of the volume's own
   object map and filesystem tree;
+- **Directory entries**: every name in the volume's filesystem tree, with the
+  inode it points at, whether it is a file, a directory or a symlink, and the
+  parent it belongs to. `FileSystem::list(inode)` returns one directory; the
+  entries are grouped by parent because APFS stores no paths, only
+  `(parent inode, name)` pairs;
 - **Images in either shape**: a bare container (as cut from a partition
   device) or a whole-disk image with a GPT in front of it. The container is
   located either way, by scanning for a superblock that passes its checksum.
@@ -63,7 +79,17 @@ whose wrong answers look like right ones.
   pointed at has a single-leaf map. A map large enough to need a second level
   is reported as unsupported rather than searched wrongly;
 - **Snapshots.** The snapshot metadata tree's oid is parsed, but walking it and
-  reading historical versions of a file is not implemented.
+  reading historical versions of a file is not implemented;
+- **File contents.** Names and inodes are read; the bytes behind a file are
+  not. The extent records (type 5) are in the same tree and would be the next
+  step, but this reader does not decode them yet;
+- **The volume object map.** `apsb_root_tree_oid` is a virtual id that has to
+  be resolved through the volume's own map, and that map's location is reached
+  through a chain this reader does not follow - the `apsb_omap_oid` values in
+  real images do not resolve through the container's map. The filesystem tree
+  is found by scanning for `FSTREE` nodes and taking the highest `xid`
+  instead. That is stated here because it is weaker: it would return a tree
+  the volume has abandoned, and cannot tell two volumes' trees apart.
 
 ## Checksums are the point
 

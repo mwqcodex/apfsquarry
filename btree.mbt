@@ -184,27 +184,33 @@ pub fn BTreeNode::entry(
   }
   let c = Cursor::new(self.block.bytes)
   c.skip(self.toc_offset, "table of contents")
-  // The table of contents is *two parallel runs of 4-byte slots*, not one run
-  // of 8-byte records. A fixed-size tree stores `kvoff_t` = (key offset u16,
-  // value offset u16) per entry, so a slot is 4 bytes: the key offsets occupy
-  // the first half of the table space and the value offsets the second half,
-  // counting from the middle. Reading a slot as one little-endian u32 gets
-  // `key_offset | (value_offset << 16)` - 1048576 for a key at 0 and a value
-  // at 16 - which then indexes a megabyte into a 4 KiB block.
-  let half = (self.keys_start - self.toc_offset) / 2L
+  // The table of contents has two layouts and they are not variations of each
+  // other:
+  //
+  //   fixed-size    `kvoff_t`  - two `u16`, the key offset then the value
+  //                              offset, in one 4-byte slot per entry
+  //   variable-size `kvloc_t`  - two `nloc_t`, each an offset and a length, in
+  //                              one 8-byte slot per entry
+  //
+  // Both are *interleaved per entry*: slot `i` is at `toc + i * slot_size`,
+  // and the value half is not a separate run further along. Reading the
+  // variable form as two parallel arrays - key locations in the first half of
+  // the table space, value locations in the second - finds plausible-looking
+  // numbers because the table space is large and mostly unused, and returns
+  // values of the wrong length. That is how a directory record came back as 8
+  // bytes instead of the 18 `j_drec_val_t` actually is.
   let (koff, klen, voff, vlen) = if self.fixed_kv {
+    // One 4-byte slot: key offset, then value offset. The lengths come from
+    // the tree's `btree_info_t`, not from the slot.
     c.skip(4L * index.to_int64(), "key offset slot")
     let k_off = c.u16("key offset").to_int64()
-    c.skip(half - 4L * (index.to_int64() + 1L), "rest of key offsets")
     let v_off = c.u16("value offset").to_int64()
     (k_off, key_len_hint, v_off, val_len_hint)
   } else {
-    // Variable-size: `kvloc_t` = nloc_t(4) key + nloc_t(4) value, and the
-    // two nloc_t's live in the two halves exactly as above.
-    c.skip(4L * index.to_int64(), "key location")
+    // One 8-byte slot: key offset, key length, value offset, value length.
+    c.skip(8L * index.to_int64(), "table of contents entry")
     let k_off = c.u16("key offset").to_int64()
     let k_len = c.u16("key length").to_int64()
-    c.skip(half - 4L * (index.to_int64() + 1L), "rest of key locations")
     let v_off = c.u16("value offset").to_int64()
     let v_len = c.u16("value length").to_int64()
     (k_off, k_len, v_off, v_len)
@@ -214,7 +220,19 @@ pub fn BTreeNode::entry(
   }
   let kstart = self.keys_start + koff
   let kend = kstart + klen
-  let vstart = self.vals_start - voff - vlen
+  // `voff` is measured backward from the end of the value area to the *start*
+  // of the value, in both forms, and the value extends forward from there.
+  // Verified against bytes in both: the container object map (fixed) has
+  // `vo = 16` for a 16-byte `omap_val_t` that starts at 4040, and a
+  // filesystem-tree node (variable) has `vo = 144` for an 18-byte
+  // `j_drec_val_t` that starts at 3912 and holds file id 3.
+  //
+  // Subtracting the length too - the natural reading of "an offset and a
+  // length" - lands one value late and reads a neighbour. The neighbour decodes
+  // as a struct with plausible numbers in every field, which is why this went
+  // unnoticed: `paddr` came out as 68719476752 instead of 131, and lookups
+  // returned something rather than nothing.
+  let vstart = self.vals_start - voff
   let vend = vstart + vlen
   let limit = self.block.bytes.length().to_int64()
   if kend > limit || vend > limit || kstart < 0L || vstart < 0L {

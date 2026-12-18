@@ -20,6 +20,8 @@ pub const DEFAULT_BLOCK_SIZE : Int64 = 4096
 
 pub const OBJ_HEADER_SIZE : Int64 = 32
 
+pub const ROOT_DIR_INODE : Int64 = 2
+
 pub fn bytes_to_string(ArrayView[Byte]) -> String
 
 pub fn find_container(Bytes) -> Int64 raise DecodeError
@@ -100,6 +102,31 @@ pub fn Container::read_virtual(Self, Int64) -> Block raise DecodeError
 pub fn Container::virtual_to_physical(Self, Int64) -> Int64 raise DecodeError
 pub fn Container::volume(Self, Int32) -> Volume raise DecodeError
 
+#derive(@debug.Debug)
+pub(all) struct DirEntry {
+  parent : Int64
+  file_id : Int64
+  name : String
+  kind : EntryKind
+  date_added : UInt64
+}
+
+#derive(@debug.Debug)
+pub enum EntryKind {
+  File
+  Directory
+  Symlink
+  Other(kind~ : Int32)
+}
+
+pub(all) struct FileSystem {
+  container : Container
+  volume : Volume
+  root_tree_oid : Int64
+}
+pub fn FileSystem::entries(Self) -> Array[DirEntry] raise DecodeError
+pub fn FileSystem::list(Self, Int64) -> Array[DirEntry] raise DecodeError
+
 pub(all) struct ObjectMap {
   flags : Int32
   snapshot_count : Int32
@@ -121,6 +148,7 @@ pub(all) struct Volume {
   dir_count : Int64
   block_size : Int64
 }
+pub fn Volume::file_system(Self) -> FileSystem raise DecodeError
 
 // Type aliases
 
