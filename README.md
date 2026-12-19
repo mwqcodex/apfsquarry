@@ -14,6 +14,7 @@ driver with a C++ dependency. This is neither.
 
 ```
 $ moon run cmd/main -- --list internal/fixtures/populated.raw
+$ moon run cmd/main -- --extract=22:/tmp/big.bin internal/fixtures/populated.raw
 internal/fixtures/fresh.raw: 8388608 bytes
 container at byte 20480
   block size:  4096
@@ -60,6 +61,17 @@ volume 0: Pop
   parent it belongs to. `FileSystem::list(inode)` returns one directory; the
   entries are grouped by parent because APFS stores no paths, only
   `(parent inode, name)` pairs;
+- **File contents**: `FileSystem::read_file(inode)` returns a file's bytes.
+  The size comes from the inode's `DSTREAM` xfield - not from the extent list,
+  whose last run is padded to a block boundary - and the bytes are gathered
+  from the file-extent records, which may be several runs with holes between
+  them. `Filesystem::inode(inode)` gives the mode, size, name and extent list;
+  `readlink(inode)` gives a symlink's target, which APFS stores as an xattr
+  rather than a data stream;
+- **Multi-level filesystem trees**: a volume with more than a leaf's worth of
+  records has an interior root, and the walk descends through it, resolving
+  each child through the volume's own object map. A 24 MB volume with 120 files
+  has a level-1 root with 13 children and reads correctly;
 - **Images in either shape**: a bare container (as cut from a partition
   device) or a whole-disk image with a GPT in front of it. The container is
   located either way, by scanning for a superblock that passes its checksum.
@@ -77,20 +89,15 @@ whose wrong answers look like right ones.
   project;
 - **Object maps with interior nodes.** Every container this reader has been
   pointed at has a single-leaf map. A map large enough to need a second level
-  is reported as unsupported rather than searched wrongly;
-- **Snapshots.** The snapshot metadata tree's oid is parsed, but walking it and
-  reading historical versions of a file is not implemented;
-- **File contents.** Names and inodes are read; the bytes behind a file are
-  not. The extent records (type 5) are in the same tree and would be the next
-  step, but this reader does not decode them yet;
-- **Filesystem trees with interior nodes.** The volume's own object map *is*
-  followed: `apsb_omap_oid` gives the map, its B-tree root answers for the
-  virtual id in `apsb_root_tree_oid`, and the result is checked to be a node of
-  type `OBJECT_TYPE_BTREE` with subtype `OBJECT_TYPE_FSTREE` before it is used.
-  What is not implemented is descending below that node: a child pointer inside
-  an interior node is another virtual id, and a multi-level filesystem tree is
-  reported as unsupported rather than read with the wrong map. Every volume
-  this reader has been pointed at has a single-leaf tree.
+  is reported as unsupported rather than searched wrongly. (The *filesystem*
+  tree's interior nodes are handled; an object map is a different tree and, in
+  every image seen here, a single leaf;)
+- **Compressed and encrypted file data.** A file whose content is compressed
+  (`com.apple.decmpfs`) or encrypted stores bytes that are not the file's
+  bytes, and this reader has neither the decompressor nor the key. It reports
+  what it finds rather than returning those bytes as if they were the content;
+- **Snapshots as a browsing mode.** The snapshot metadata tree's oid is parsed
+  but walking history is not implemented.
 
 ## Checksums are the point
 
@@ -151,6 +158,7 @@ tree for every superblock and look correct on the newest one.
 | `container.mbt` | `NXSB`, the container object map, volume lookup |
 | `volume.mbt` | `APSB`, volume fields |
 | `fs.mbt` | the volume's object map, `FSTREE` records, directory entries |
+| `inode.mbt` | inodes, file extents, xattrs, reading a file's bytes |
 
 The split follows the format, not the file sizes: a bug in the checksum is not
 a bug in the B-tree, and a test that fails should say which layer it was in.
@@ -162,8 +170,8 @@ moon test --target native
 moon test --target wasm-gc
 ```
 
-52 tests: 18 that read the committed images and exercise the format end to
-end, 26 that cover the edges the fixtures do not reach, and 8 for the command
+65 tests: 21 that read the committed images and exercise the format end to
+end, 34 that cover the edges the fixtures do not reach, and 10 for the command
 line. The edge cases are every error variant
 rendered, a block size of zero, a negative block number, an unmapped virtual
 object id, an entry index past the end of a node, a block that verifies but is

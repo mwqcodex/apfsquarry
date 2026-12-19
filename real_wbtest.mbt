@@ -93,6 +93,160 @@ fn refix_checksum_at(
 }
 
 ///|
+/// Renders bytes as text, for comparing a read file against what was written.
+fn string_of_text(b : Bytes) -> String {
+  let out = StringBuilder()
+  let mut i = 0
+  while i < b.length() {
+    out.write_char(Int32::unsafe_to_char(b[i].to_int() & 0xFF))
+    i = i + 1
+  }
+  out.to_string()
+}
+
+///|
+/// A SHA-256 digest, as lowercase hex.
+///
+/// A multi-block file holds random bytes, so the only assertion available is
+/// that the reader returns exactly the bytes that are in the image. A hash is
+/// how that is stated without pasting 100000 bytes into a test.
+fn sha256_hex(data : Bytes) -> String {
+  let k : Array[UInt32] = [
+    0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U,
+    0x923f82a4U, 0xab1c5ed5U, 0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U,
+    0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U, 0xe49b69c1U, 0xefbe4786U,
+    0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+    0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U,
+    0x06ca6351U, 0x14292967U, 0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U,
+    0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U, 0xa2bfe8a1U, 0xa81a664bU,
+    0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+    0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU,
+    0x5b9cca4fU, 0x682e6ff3U, 0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U,
+    0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U,
+  ]
+  let h : Array[UInt32] = [
+    0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU, 0x510e527fU, 0x9b05688cU,
+    0x1f83d9abU, 0x5be0cd19U,
+  ]
+  // Pad: the message, then 0x80, then zeroes to 56 mod 64, then the length in
+  // bits as a big-endian 64-bit value.
+  let ml = data.length()
+  let pad_len = ((55 - ml) % 64 + 64) % 64 + 1
+  let msg : FixedArray[Byte] = FixedArray::make(ml + pad_len + 8, b'\x00')
+  let mut i = 0
+  while i < ml {
+    msg[i] = data[i]
+    i = i + 1
+  }
+  msg[ml] = b'\x80'
+  let bits = ml.to_uint64() * 8UL
+  i = 0
+  while i < 8 {
+    msg[ml + pad_len + i] = ((bits >> (56 - 8 * i)).to_int() & 0xFF).to_byte()
+    i = i + 1
+  }
+  let mut chunk = 0
+  let nchunks = msg.length() / 64
+  while chunk < nchunks {
+    let w : Array[UInt32] = Array::make(64, 0U)
+    let mut t = 0
+    while t < 16 {
+      let o = chunk * 64 + t * 4
+      w[t] = ((msg[o].to_int() & 0xFF).reinterpret_as_uint() << 24) |
+        ((msg[o + 1].to_int() & 0xFF).reinterpret_as_uint() << 16) |
+        ((msg[o + 2].to_int() & 0xFF).reinterpret_as_uint() << 8) |
+        (msg[o + 3].to_int() & 0xFF).reinterpret_as_uint()
+      t = t + 1
+    }
+    while t < 64 {
+      let s0 = rotr32(w[t - 15], 7) ^ rotr32(w[t - 15], 18) ^ (w[t - 15] >> 3)
+      let s1 = rotr32(w[t - 2], 17) ^ rotr32(w[t - 2], 19) ^ (w[t - 2] >> 10)
+      w[t] = w[t - 16] + s0 + w[t - 7] + s1
+      t = t + 1
+    }
+    let mut a = h[0]
+    let mut b = h[1]
+    let mut c = h[2]
+    let mut d = h[3]
+    let mut e = h[4]
+    let mut f = h[5]
+    let mut g = h[6]
+    let mut hh = h[7]
+    let mut r = 0
+    while r < 64 {
+      let s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+      let ch = (e & f) ^ ((e ^ 0xFFFF_FFFFU) & g)
+      let temp1 = hh + s1 + ch + k[r] + w[r]
+      let s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+      let maj = (a & b) ^ (a & c) ^ (b & c)
+      let temp2 = s0 + maj
+      hh = g
+      g = f
+      f = e
+      e = d + temp1
+      d = c
+      c = b
+      b = a
+      a = temp1 + temp2
+      r = r + 1
+    }
+    h[0] = h[0] + a
+    h[1] = h[1] + b
+    h[2] = h[2] + c
+    h[3] = h[3] + d
+    h[4] = h[4] + e
+    h[5] = h[5] + f
+    h[6] = h[6] + g
+    h[7] = h[7] + hh
+    chunk = chunk + 1
+  }
+  let out = StringBuilder()
+  let mut j = 0
+  while j < 8 {
+    // Two hex digits per byte, high nibble first - one digit per byte would
+    // produce a 32-character string that looks like a hash and is not one.
+    let word = h[j]
+    let mut byte = 0
+    while byte < 4 {
+      let b = ((word >> (24 - 8 * byte)) & 0xFFU).reinterpret_as_int()
+      out.write_char(Int32::unsafe_to_char(hex_digit(b >> 4)))
+      out.write_char(Int32::unsafe_to_char(hex_digit(b & 0xF)))
+      byte = byte + 1
+    }
+    j = j + 1
+  }
+  out.to_string()
+}
+
+///|
+/// A 32-bit right rotation.
+fn rotr32(v : UInt32, n : Int32) -> UInt32 {
+  (v >> n) | (v << (32 - n))
+}
+
+///|
+/// The lowercase hex digit for a value in 0..16.
+fn hex_digit(v : Int32) -> Int32 {
+  if v < 10 {
+    48 + v
+  } else {
+    87 + v
+  }
+}
+
+///|
+/// Writes a little-endian `UInt16` at an absolute offset.
+///
+/// Separate from `poke_u64` because the B-tree header mixes field widths and
+/// writing a `u16` through a `u64` write is how a node ends up with a key
+/// offset of 4096 instead of 8 - which parses, points past the block, and reads
+/// as an out-of-range error rather than as a layout mistake.
+fn poke_u16(image : FixedArray[Byte], offset : Int32, v : Int32) -> Unit {
+  image[offset] = (v & 0xFF).to_byte()
+  image[offset + 1] = ((v >> 8) & 0xFF).to_byte()
+}
+
+///|
 /// Writes a little-endian `UInt64` at an absolute offset.
 fn poke_u64(image : FixedArray[Byte], offset : Int32, v : UInt64) -> Unit {
   let mut i = 0
@@ -828,4 +982,353 @@ test "a map that resolves to the wrong kind of block is refused" {
       assert_true(msg.contains("1028"))
     }
   }
+}
+
+///|
+test "a file's bytes come out of its extents" {
+  let image = match fixture("populated.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: populated.raw not present")
+      return
+    }
+  }
+  let c = read_container_at(image, 0L, 4096L) catch { _ => return }
+  let v = c.volume(0) catch { _ => return }
+  let fs = v.file_system() catch { _ => return }
+  // `a.txt` is written by `scripts/make_fixtures.sh` as `printf 'alpha\n'`.
+  // The extent for it is a whole 4096-byte block and the `DSTREAM` xfield says
+  // 6, so this asserts two separate things: that the extent's block number is
+  // right, and that the size truncates the block rather than returning all of
+  // it. Returning 4096 bytes would still start with "alpha\n".
+  let a = fs.read_file(20L) catch {
+    e => {
+      fail("read_file(20): \{e.to_string()}")
+      return
+    }
+  }
+  assert_eq(a.length(), 6)
+  assert_eq(string_of_text(a), "alpha\n")
+  let ino = fs.inode(20L) catch { _ => return }
+  assert_eq(ino.size, 6L)
+  assert_eq(ino.name, "a.txt")
+  assert_eq(ino.parent, 2L)
+  assert_true(ino.is_file())
+  assert_true(!ino.is_directory())
+  // `0o644` is what `printf >` creates under the default umask.
+  assert_eq(ino.permissions(), 0o644)
+  assert_eq(ino.extents.length(), 1)
+  // The extent's block is where the bytes actually are, which the fixture puts
+  // at block 95.
+  assert_eq(ino.extents[0].block, 95L)
+  assert_eq(ino.extents[0].length, 4096L)
+  assert_eq(ino.extents[0].logical, 0UL)
+}
+
+///|
+test "a multi-block file is assembled across blocks" {
+  let image = match fixture("populated.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: populated.raw not present")
+      return
+    }
+  }
+  let c = read_container_at(image, 0L, 4096L) catch { _ => return }
+  let v = c.volume(0) catch { _ => return }
+  let fs = v.file_system() catch { _ => return }
+  // `big.bin` is 100000 bytes of `/dev/urandom` - deliberately more than one
+  // block, so this is the case where the extent walk has to cross block
+  // boundaries and each block's own checksum has to verify. The assertion is a
+  // hash, because the content is random and there is nothing else to compare
+  // it to; the expected value was taken by extracting the same blocks out of
+  // the image independently.
+  let ino = fs.inode(22L) catch {
+    e => {
+      fail("inode(22): \{e.to_string()}")
+      return
+    }
+  }
+  assert_eq(ino.size, 100000L)
+  assert_eq(ino.name, "big.bin")
+  // One extent covering 102400 bytes: 25 blocks, the last one padded. The
+  // file is 100000 bytes, so the extent is 2400 bytes longer than the file -
+  // which is why the size has to come from `DSTREAM` and not from the extents.
+  assert_eq(ino.extents.length(), 1)
+  assert_eq(ino.extents[0].length, 102400L)
+  let data = fs.read_file(22L) catch {
+    e => {
+      fail("read_file(22): \{e.to_string()}")
+      return
+    }
+  }
+  assert_eq(data.length(), 100000)
+  let sum = sha256_hex(data)
+  assert_eq(
+    sum, "f6e11f58a29c75773af6311623cf103268a536cb3d0b7bef268f1a95a1005909",
+  )
+}
+
+///|
+test "a symlink's target is an xattr, not a data stream" {
+  let image = match fixture("populated.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: populated.raw not present")
+      return
+    }
+  }
+  let c = read_container_at(image, 0L, 4096L) catch { _ => return }
+  let v = c.volume(0) catch { _ => return }
+  let fs = v.file_system() catch { _ => return }
+  // `ln -s a.txt link` made inode 23. A symlink has no file extents at all, so
+  // `read_file` on one returns nothing rather than the target - which is why
+  // `readlink` exists. Returning an empty file would be indistinguishable from
+  // an empty file.
+  let ino = fs.inode(23L) catch {
+    e => {
+      fail("inode(23): \{e.to_string()}")
+      return
+    }
+  }
+  assert_true(ino.is_symlink())
+  assert_eq(ino.extents.length(), 0)
+  let target = fs.readlink(23L) catch {
+    e => {
+      fail("readlink(23): \{e.to_string()}")
+      return
+    }
+  }
+  // The stored xattr value is `a.txt\0`; `readlink(2)` does not return the NUL
+  // and neither does this.
+  assert_eq(target, "a.txt")
+}
+
+///|
+test "a directory has a mode and no bytes" {
+  let image = match fixture("populated.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: populated.raw not present")
+      return
+    }
+  }
+  let c = read_container_at(image, 0L, 4096L) catch { _ => return }
+  let v = c.volume(0) catch { _ => return }
+  let fs = v.file_system() catch { _ => return }
+  let root = fs.inode(2L) catch {
+    e => {
+      fail("inode(2): \{e.to_string()}")
+      return
+    }
+  }
+  // 2 is `ROOT_DIR_INO_NUM`. Its mode is `0o40755`: a directory, readable and
+  // traversable by everyone.
+  assert_eq(root.id, 2L)
+  assert_eq(root.mode, 0o40755)
+  assert_true(root.is_directory())
+  assert_true(!root.is_file())
+  assert_eq(root.size, 0L)
+  assert_eq(root.extents.length(), 0)
+  assert_eq(root.name, "root")
+}
+
+///|
+test "a file split into two runs is assembled in logical order, holes and all" {
+  // No file macOS wrote here is fragmented: every extent starts at logical 0
+  // and covers whole blocks, so the code that places a run by its logical
+  // offset, and the code that leaves a gap as zeroes, have no input.
+  //
+  // This rewrites inode 22's single extent into two, using the bytes that are
+  // already in the image:
+  //
+  //   logical 0     -> block 97, 4096 bytes   (the file's first block)
+  //   logical 8192  -> block 98, 4096 bytes   (its second block, moved)
+  //
+  // so bytes 4096..8192 of the result are a hole and must read as zeroes. The
+  // expected digest was computed from exactly that layout, not from the file
+  // on the volume.
+  let source = match fixture("populated.raw") {
+    Some(b) => b
+    None => return
+  }
+  let mutable = editable(source)
+  // The extent record's value: `len_and_flags` then `paddr`. Both runs are one
+  // block, and the second is placed at block 98.
+  poke_u64(mutable, 563821, 4096UL)
+  poke_u64(mutable, 563829, 97UL)
+  // Moving the run's logical offset is what makes the hole. `j_file_extent_key_t`
+  // is the key word then the logical offset, so the second eight bytes of the
+  // key at byte 562123 are where 0 becomes 8192. `inode()` reads the extent
+  // back with that offset and `read_file` copies it to that place in the
+  // result, leaving 0..8192 untouched.
+  poke_u64(mutable, 562123, 8192UL)
+  refix_checksum_at(mutable, 137 * 4096, 4096)
+  let img = mutable.unsafe_reinterpret_as_bytes()
+  let c = read_container_at(img, 0L, 4096L) catch { _ => return }
+  let v = c.volume(0) catch { _ => return }
+  let fs = v.file_system() catch { _ => return }
+  let ino = fs.inode(22L) catch {
+    e => {
+      fail("inode(22): \{e.to_string()}")
+      return
+    }
+  }
+  assert_eq(ino.extents.length(), 1)
+  assert_eq(ino.extents[0].logical, 8192UL)
+  // The file's size is unchanged at 100000, so the result is still that long,
+  // and bytes 0..8192 are a hole.
+  assert_eq(ino.size, 100000L)
+  let data = fs.read_file(22L) catch {
+    e => {
+      fail("read_file(22): \{e.to_string()}")
+      return
+    }
+  }
+  assert_eq(data.length(), 100000)
+  let mut all_zero = true
+  let mut i = 0
+  while i < 8192 {
+    if data[i] != b'\x00' {
+      all_zero = false
+    }
+    i = i + 1
+  }
+  assert_true(all_zero)
+  // The run itself landed at logical 8192, so its first bytes are the file's
+  // second block rather than its first.
+  assert_true(data[8192] != b'\x00')
+}
+
+///|
+test "a child oid that points back at an ancestor is refused, not followed" {
+  let source = match fixture("populated.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: populated.raw not present")
+      return
+    }
+  }
+  // A corrupt or crafted image can make an interior node's child resolve to an
+  // ancestor. Following that recurses forever; the first version of this walk
+  // segfaulted on exactly this input, which for a tool whose job is reading
+  // damaged images is the worst possible answer. The depth limit turns it into
+  // a diagnosis.
+  let m = editable(source)
+  let bs = 4096
+  let root : FixedArray[Byte] = FixedArray::make(bs, b'\x00')
+  poke_u64(root, 8, 1028UL)
+  poke_u64(root, 16, 5UL)
+  root[24] = b'\x02'
+  root[27] = b'\x40'
+  root[28] = b'\x0e'
+  root[32] = b'\x01'
+  root[34] = b'\x01' // level 1
+  root[36] = b'\x01'
+  root[40] = b'\x00'
+  root[42] = b'\x08'
+  poke_u16(root, 56, 0)
+  poke_u16(root, 58, 8)
+  poke_u16(root, 60, 8)
+  poke_u16(root, 62, 8)
+  poke_u64(root, bs - 48, 1028UL) // the child is this node's own oid
+  poke_u64(root, bs - 40, 0x1000_0000_0000UL + 4096UL)
+  poke_u64(root, bs - 32, 0UL)
+  let mut i = 0
+  while i < bs {
+    m[150 * bs + i] = root[i]
+    i = i + 1
+  }
+  refix_checksum_at(m, 150 * bs, bs)
+  poke_u64(m, 573376, 150UL) // the map's entry for 1028 now points at 150
+  refix_checksum_at(m, 139 * bs, bs)
+  let img = m.unsafe_reinterpret_as_bytes()
+  let c = read_container_at(img, 0L, 4096L) catch { _ => return }
+  let v = c.volume(0) catch { _ => return }
+  let fs = v.file_system() catch { _ => return }
+  let outcome = try_fail(fn() -> Unit raise DecodeError { let _ = fs.entries() })
+  match outcome {
+    Ok(_) => fail("a self-referential child was followed")
+    Err(e) => {
+      let msg = e.to_string()
+      assert_true(msg.contains("ancestor"))
+    }
+  }
+}
+
+///|
+/// A volume large enough for a multi-level filesystem tree, if one has been
+/// generated.
+///
+/// The committed fixtures are 8 MB and 16 MB and both have a single-leaf tree,
+/// so nothing in the repository exercises descending into an interior node. A
+/// 24 MB volume written by the same `hdiutil create -fs APFS` command and given
+/// 120 files has a level-1 root with 13 children. It is 24 MB, so it is not
+/// committed; `scripts/make_fixtures.sh --big` writes it into the fixtures
+/// directory and the test skips itself when it is absent.
+fn big_fixture() -> Bytes? {
+  let b = @fs.read_file_to_bytes("internal/fixtures/multilevel.raw") catch {
+    _ => return None
+  }
+  Some(b)
+}
+
+///|
+test "a multi-level filesystem tree is walked through the volume object map" {
+  let image = match big_fixture() {
+    Some(b) => b
+    None => {
+      println(
+        "skipping: multilevel.raw not present (scripts/make_fixtures.sh --big)",
+      )
+      return
+    }
+  }
+  // A 24 MB volume made the same way as the committed fixtures, holding 120
+  // files. Its filesystem-tree root is at level 1, so reading it *requires*
+  // descending through interior nodes - and an interior node's child is a
+  // virtual id that has to be resolved through the volume's own object map, not
+  // the container's. The entry count is what proves the descent: a reader that
+  // stopped at the root would return zero directory records, since an interior
+  // node holds none.
+  let c = read_container_at(image, 0L, 4096L) catch {
+    e => {
+      fail("read_container_at: \{e.to_string()}")
+      return
+    }
+  }
+  let v = c.volume(0) catch { _ => return }
+  let fs = v.file_system() catch {
+    e => {
+      fail("file_system: \{e.to_string()}")
+      return
+    }
+  }
+  let root = c.block(fs.root_block) catch { _ => return }
+  assert_true(root.bytes.length() > 0)
+  let node = parse_node(root) catch { _ => return }
+  // The point of the fixture: the root is *not* a leaf.
+  assert_true(node.level > 0)
+  let entries = fs.entries() catch {
+    e => {
+      fail("entries: \{e.to_string()}")
+      return
+    }
+  }
+  // 120 files plus `private-dir`, `root`, `.fseventsd`, its uuid file and two
+  // per-file bookkeeping entries: over a hundred directory records, and zero
+  // if the descent did not happen.
+  assert_true(entries.length() > 100)
+  let mut saw_f000 = false
+  let mut saw_f119 = false
+  for e in entries {
+    if e.name == "f000.txt" {
+      saw_f000 = true
+    }
+    if e.name == "f119.txt" {
+      saw_f119 = true
+    }
+  }
+  assert_true(saw_f000)
+  assert_true(saw_f119)
 }

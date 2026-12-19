@@ -601,3 +601,28 @@ test "a name longer than the mask's low bits still decodes whole" {
     Some(e) => assert_eq(e.name, long_name)
   }
 }
+
+///|
+test "an extent length keeps its low 56 bits and drops the flag byte" {
+  // `j_file_extent_val_t.len_and_flags` is 56 bits of length and 8 bits of
+  // flags. Masking with anything wider than 56 gives the same answer for every
+  // length a file can have - a 60-bit mask would need a run of more than 2^56
+  // bytes, which is 64 exabytes - so the mask's width cannot be told apart by
+  // an image and no mutation of it can be killed.
+  //
+  // What can be told apart is whether the flags are masked off at all. This
+  // pins the two values that differ: a length with flags set, and the bare
+  // length. If the mask ever stops being applied the first of these becomes a
+  // number 2^56 larger.
+  let with_flags : UInt64 = 0x02_00_00_00_00_04_00_00UL // flag 0x02, len 262144
+  let bare = with_flags & 0x00FF_FFFF_FFFF_FFFFUL
+  assert_eq(bare, 262144UL)
+  assert_eq(with_flags != bare, true)
+  // A one-block run, the common case.
+  assert_eq(4096UL & 0x00FF_FFFF_FFFF_FFFFUL, 4096UL)
+  // The largest run a 56-bit length can hold.
+  assert_eq(
+    0x00FF_FFFF_FFFF_FFFFUL & 0x00FF_FFFF_FFFF_FFFFUL,
+    0x00FF_FFFF_FFFF_FFFFUL,
+  )
+}

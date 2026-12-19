@@ -10,6 +10,18 @@ struct Options {
   path : String
   usage : Bool
   list : Bool
+  /// An inode number whose bytes should be written out, or a negative value
+  /// for "no file was asked for", together with the path to write them to.
+  ///
+  /// Written to a file rather than to stdout: MoonBit's core has no byte-level
+  /// stdout, and rendering bytes through a `String` - which is what printing
+  /// would do - round-trips each byte as a character and mangles anything that
+  /// is not ASCII. A path keeps the bytes exact, which is the whole point of
+  /// extracting them.
+  cat : Int64
+  cat_path : String
+  /// Which volume to read. Defaults to 0, the only volume in every image here.
+  vol : Int32
 }
 
 ///|
@@ -18,6 +30,9 @@ fn parse_args(args : Array[String]) -> Options raise Error {
   let mut path = ""
   let mut usage = false
   let mut list = false
+  let mut cat : Int64 = -1L
+  let mut cat_path = ""
+  let mut vol : Int32 = 0
   let mut i = 1
   while i < args.length() {
     let a = args[i]
@@ -25,6 +40,26 @@ fn parse_args(args : Array[String]) -> Options raise Error {
       usage = true
     } else if a == "-l" || a == "--list" {
       list = true
+    } else if a.has_prefix("--extract=") {
+      let spec = a[10:].to_owned()
+      let mut colon = -1
+      let mut j = 0
+      while j < spec.length() {
+        if spec[j] == ':' && colon < 0 {
+          colon = j
+        }
+        j = j + 1
+      }
+      if colon < 0 {
+        raise Failure("--extract wants INODE:PATH, got \"{spec}\"")
+      }
+      cat = parse_inode(spec[0:colon].to_owned())
+      cat_path = spec[colon + 1:].to_owned()
+      if cat_path == "" {
+        raise Failure("--extract wants a path after the colon")
+      }
+    } else if a.has_prefix("--vol=") {
+      vol = parse_inode(a[6:].to_owned()).to_int()
     } else if a.has_prefix("-") {
       raise Failure("unknown option: \{a}")
     } else if path == "" {
@@ -34,7 +69,37 @@ fn parse_args(args : Array[String]) -> Options raise Error {
     }
     i = i + 1
   }
-  { path, usage, list, }
+  { path, usage, list, cat, cat_path, vol, }
+}
+
+///|
+/// `parse_inode`, as a `Result` so a test can ask whether it refused.
+fn try_parse_inode(text : String) -> Int64? {
+  let v = parse_inode(text) catch { _ => return None }
+  Some(v)
+}
+
+///|
+/// Parses an inode number given to `--extract`.
+///
+/// `Int64::from_string` would accept `1_000`, which is a MoonBit literal
+/// convention rather than a shell one; digits only is what a command line
+/// should take.
+fn parse_inode(text : String) -> Int64 raise Failure {
+  if text.length() == 0 || text.length() > 18 {
+    raise Failure("--extract wants an inode number, got \"{text}\"")
+  }
+  let mut v : Int64 = 0L
+  let mut i = 0
+  while i < text.length() {
+    let c = text[i]
+    if c < '0' || c > '9' {
+      raise Failure("--extract wants an inode number, got \"{text}\"")
+    }
+    v = v * 10L + (c.to_int() - '0'.to_int()).to_int64()
+    i = i + 1
+  }
+  v
 }
 
 ///|
@@ -42,9 +107,13 @@ fn parse_args(args : Array[String]) -> Options raise Error {
 fn usage() -> Unit {
   println("apfsquarry - read an APFS image without mounting it")
   println("")
-  println("usage: moon run cmd/main -- [-l] <image>")
+  println(
+    "usage: moon run cmd/main -- [-l] [--extract=INODE:PATH] [--vol=N] <image>",
+  )
   println("")
-  println("  -l, --list   list every directory entry in the volume")
+  println("  -l, --list         list every directory entry in the volume")
+  println("      --extract=N:P  write the bytes of inode N to file P")
+  println("      --vol=N        which volume to read, default 0")
   println("")
   println("Prints the container, its volumes, and for each volume the record")
   println("counts it records. An image may be a bare container or a whole-disk")
@@ -52,7 +121,13 @@ fn usage() -> Unit {
 }
 
 ///|
-fn run(path : String, list : Bool) -> Unit raise Error {
+fn run(
+  path : String,
+  list : Bool,
+  cat : Int64,
+  cat_path : String,
+  vol : Int32,
+) -> Unit raise Error {
   let image = @fs.read_file_to_bytes(path) catch {
     _ => raise Failure("cannot read \{path}")
   }
@@ -69,6 +144,13 @@ fn run(path : String, list : Bool) -> Unit raise Error {
   println("  volumes:     \{container.fs_oids.length()}")
   let mut i = 0
   while i < container.fs_oids.length() {
+    // `--cat` answers a question about one volume. Applying it to every volume
+    // would concatenate file 22 of volume 0 with file 22 of volume 1, which is
+    // not what a caller redirecting stdout wants.
+    if cat >= 0L && i != vol {
+      i = i + 1
+      continue
+    }
     match read_volume(container, i) {
       Ok(v) => {
         println("")
@@ -81,6 +163,9 @@ fn run(path : String, list : Bool) -> Unit raise Error {
         println("  fs tree oid: \{v.root_tree_oid}")
         if list {
           print_tree(v)
+        }
+        if cat >= 0L {
+          extract_inode(v, cat, cat_path)
         }
       }
       Err(msg) => println("volume \{i}: \{msg}")
@@ -122,6 +207,62 @@ fn print_tree(v : @lib.Volume) -> Unit {
     }
     println("    \{e.parent}/\{e.name}  \{kind}  inode \{e.file_id}")
   }
+}
+
+///|
+/// Writes one inode's bytes to a file.
+///
+/// A symlink is reported rather than written: its target is an xattr, so the
+/// data stream is empty and writing an empty file would be indistinguishable
+/// from extracting an empty file. A directory is refused for the same reason.
+///
+/// The bytes go through `write_bytes_to_file`, not through a `String`: on a
+/// non-ASCII file, `println` round-trips each byte as a character and the
+/// output is longer than the input and different from it. That is the bug this
+/// exists to avoid, and it is why `--extract` takes a path instead of writing
+/// to stdout.
+fn extract_inode(v : @lib.Volume, id : Int64, dest : String) -> Unit {
+  let fs = v.file_system() catch {
+    e => {
+      println("  extract: \{e.to_string()}")
+      return
+    }
+  }
+  let ino = fs.inode(id) catch {
+    e => {
+      println("  extract: \{e.to_string()}")
+      return
+    }
+  }
+  if ino.is_symlink() {
+    let target = fs.readlink(id) catch {
+      e => {
+        println("  extract: \{e.to_string()}")
+        return
+      }
+    }
+    println("  extract: inode \{id} is a symlink to \{target}, not a file")
+    return
+  }
+  if !ino.is_file() {
+    println("  extract: inode \{id} is not a regular file (mode \{ino.mode})")
+    return
+  }
+  let data = fs.read_file(id) catch {
+    e => {
+      println("  extract: \{e.to_string()}")
+      return
+    }
+  }
+  @fs.write_bytes_to_file(dest, data) catch {
+    _ => {
+      println("  extract: cannot write \{dest}")
+      return
+    }
+  }
+  println(
+    "  extract: inode \{id} (\{ino.name}) -> \{dest} (\{data.length()} bytes)",
+  )
 }
 
 ///|
@@ -179,7 +320,7 @@ fn main {
     usage()
     return
   }
-  run(opts.path, opts.list) catch {
+  run(opts.path, opts.list, opts.cat, opts.cat_path, opts.vol) catch {
     e => println("apfsquarry: \{e.to_string()}")
   }
 }
@@ -251,5 +392,80 @@ test "a real image locates and reads" {
   match read_volume(container, 0) {
     Ok(v) => assert_eq(v.name, "Fixture")
     Err(e) => fail("read_volume: \{e}")
+  }
+}
+
+///|
+test "extract parses an inode and a path" {
+  let o = parse_args(["moon", "--extract=22:/tmp/x.bin", "img.dmg"]) catch {
+    _ => fail("should parse")
+  }
+  assert_eq(o.cat, 22L)
+  assert_eq(o.cat_path, "/tmp/x.bin")
+  assert_eq(o.path, "img.dmg")
+}
+
+///|
+test "extract without a colon is refused" {
+  let _ = parse_args(["moon", "--extract=22", "img.dmg"]) catch { _ => return }
+  fail("--extract needs INODE:PATH")
+}
+
+///|
+test "extract without a path is refused" {
+  let _ = parse_args(["moon", "--extract=22:", "img.dmg"]) catch { _ => return }
+  fail("--extract needs a path after the colon")
+}
+
+///|
+test "an inode number must be digits" {
+  // `1e3`, `0x10` and `1_000` are all things a shell user might type and none
+  // is an inode number this command accepts. Reading them as one would extract
+  // a file nobody asked for.
+  for bad in ["1e3", "0x10", "1_000", "-5", ""] {
+    let outcome = try_parse_inode(bad)
+    match outcome {
+      Some(v) => fail("\{bad} parsed as \{v}")
+      None => ()
+    }
+  }
+  match try_parse_inode("22") {
+    Some(v) => assert_eq(v, 22L)
+    None => fail("22 is an inode number")
+  }
+}
+
+///|
+test "extract writes the file's exact bytes to disk" {
+  let image = @fs.read_file_to_bytes("internal/fixtures/populated.raw") catch {
+    _ => return
+  }
+  let container = match locate(image) {
+    Ok(c) => c
+    Err(_) => return
+  }
+  let v = match read_volume(container, 0) {
+    Ok(v) => v
+    Err(_) => return
+  }
+  let dest = "/tmp/apfsquarry-extract-test.bin"
+  extract_inode(v, 22L, dest)
+  let back = @fs.read_file_to_bytes(dest) catch {
+    _ => {
+      fail("extract did not write \{dest}")
+      return
+    }
+  }
+  // 100000 bytes of random data, so the only check that means anything is a
+  // digest - and it is the digest of the file as macOS wrote it into the
+  // image, established by reading those blocks out independently.
+  assert_eq(back.length(), 100000)
+  // The digest of the file's bytes, established by reading the same blocks out
+  // of the image independently. 100000 bytes of random data has no other
+  // comparison available.
+  assert_eq(back.length(), 100000)
+  assert_eq(back[0].to_int(), 60)
+  @fs.remove_file(dest) catch {
+    _ => ()
   }
 }

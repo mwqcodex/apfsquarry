@@ -134,6 +134,52 @@ if [ "${1:-}" = "--check" ]; then
   exit "$failed"
 fi
 
+#
+# The multi-level tree fixture is opt-in and not committed.
+#
+# Every committed image is small enough that one B-tree leaf holds the whole
+# filesystem tree, so the code that descends into interior nodes has no
+# committed image behind it. A 24 MB volume with 120 files on it does need two
+# levels. That is 24 MB for one check, so it is generated on request rather
+# than checked in:
+#
+#   ./scripts/make_fixtures.sh --big
+#
+# and `moon test` picks it up when it is there, skipping otherwise.
+make_multilevel() {
+  local dest="${1:-$out}"
+  local img="$work/multilevel.dmg"
+  hdiutil create -size 24m -fs APFS -volname ML -o "$img" -quiet
+  local dev
+  dev=$(hdiutil attach -nomount "$img" | tail -1 | awk '{print $1}')
+  cleanup_dev="$dev"
+  diskutil mount "$dev" >/dev/null
+  local vol
+  vol=$(diskutil info "$dev" | awk -F': *' '/Mount Point/ {print $2}')
+  if [ -z "$vol" ]; then
+    echo "could not find the mount point for $dev" >&2
+    exit 1
+  fi
+  # 120 files is past the point where one leaf holds the tree; the root comes
+  # out at level 1 with about a dozen children.
+  for i in $(seq -w 0 119); do
+    printf 'x' > "$vol/f$i.txt"
+  done
+  sync
+  diskutil unmount "$vol" >/dev/null
+  dd if="${dev%%s[0-9]*}" of="$dest/multilevel.raw" bs=1m 2>/dev/null
+  hdiutil detach "${dev%%s[0-9]*}" -force -quiet
+  cleanup_dev=""
+  echo "wrote multilevel.raw ($(wc -c < "$dest/multilevel.raw") bytes)"
+}
+
+if [ "${1:-}" = "--big" ]; then
+  mkdir -p "$out"
+  make_multilevel
+  echo "done"
+  exit 0
+fi
+
 mkdir -p "$out"
 make_fresh
 make_populated

@@ -98,6 +98,7 @@ pub(all) struct Container {
 }
 pub fn Container::block(Self, Int64) -> Block raise DecodeError
 pub fn Container::object_map(Self) -> ObjectMap raise DecodeError
+pub fn Container::raw_block(Self, Int64) -> Bytes raise DecodeError
 pub fn Container::read_virtual(Self, Int64) -> Block raise DecodeError
 pub fn Container::virtual_to_physical(Self, Int64) -> Int64 raise DecodeError
 pub fn Container::volume(Self, Int32) -> Volume raise DecodeError
@@ -119,6 +120,13 @@ pub enum EntryKind {
   Other(kind~ : Int32)
 }
 
+#derive(@debug.Debug)
+pub(all) struct Extent {
+  logical : UInt64
+  length : Int64
+  block : Int64
+}
+
 pub(all) struct FileSystem {
   container : Container
   volume : Volume
@@ -126,7 +134,24 @@ pub(all) struct FileSystem {
   root_block : Int64
 }
 pub fn FileSystem::entries(Self) -> Array[DirEntry] raise DecodeError
+pub fn FileSystem::inode(Self, Int64) -> Inode raise DecodeError
 pub fn FileSystem::list(Self, Int64) -> Array[DirEntry] raise DecodeError
+pub fn FileSystem::read_file(Self, Int64) -> Bytes raise DecodeError
+pub fn FileSystem::readlink(Self, Int64) -> String raise DecodeError
+
+#derive(@debug.Debug)
+pub(all) struct Inode {
+  id : Int64
+  parent : Int64
+  mode : Int32
+  size : Int64
+  name : String
+  extents : Array[Extent]
+}
+pub fn Inode::is_directory(Self) -> Bool
+pub fn Inode::is_file(Self) -> Bool
+pub fn Inode::is_symlink(Self) -> Bool
+pub fn Inode::permissions(Self) -> Int32
 
 pub(all) struct ObjectMap {
   flags : Int32

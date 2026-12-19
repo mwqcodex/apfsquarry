@@ -208,6 +208,30 @@ fn read_block_from(
 }
 
 ///|
+/// Reads a block's bytes without interpreting it as an object.
+///
+/// Not every block is an object. Metadata blocks carry a 32-byte object header
+/// and a Fletcher-64 checksum; file *data* blocks carry neither - they are just
+/// bytes - so running one through `block` fails its checksum and reads its
+/// first four bytes as a checksum. On the fixture, `a.txt` starts at block 95
+/// with `alpha\n`, which `block` rejects as a bad checksum and would otherwise
+/// report as a 4-megabyte block number.
+pub fn Container::raw_block(
+  self : Container,
+  number : Int64,
+) -> Bytes raise DecodeError {
+  if number < 0L || number >= self.block_count {
+    raise BadValue(field="block_number", value=number)
+  }
+  let offset = self.base_block * self.block_size + number * self.block_size
+  let limit = self.image.length().to_int64()
+  if offset < 0L || offset + self.block_size > limit {
+    raise OutOfBounds(what="block", offset~, size=self.block_size, limit~)
+  }
+  self.image[offset.to_int():(offset + self.block_size).to_int()].to_owned()
+}
+
+///|
 /// Reads a block of the container at block number `number`.
 pub fn Container::block(
   self : Container,

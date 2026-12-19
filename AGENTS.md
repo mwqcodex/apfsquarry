@@ -142,10 +142,38 @@ The `FileSystem` type keeps both numbers: `root_oid` is what the superblock
 names, `root_block` is what the map answered. Error messages quote the oid
 because that is the field an operator can find on disk.
 
-What is still missing is descending into a *multi-level* filesystem tree: a
-child pointer in an interior node is another virtual id and needs the same map
-again. Every volume here has a single-leaf tree, so that path raises
-`Unsupported` rather than being written blind.
+A child pointer inside an interior node is another virtual id and is resolved
+through the same map. `FileSystem::walk` is the one implementation of that rule;
+`entries`, `inode` and `readlink` all go through it, because three copies of the
+descent rule would be three places to get it wrong.
+
+A volume needs a second level sooner than expected: the 16 MB fixture's tree is
+a single leaf, and a 24 MB volume with 120 files has a level-1 root with 13
+children. Refusing interior nodes made the reader work on small images and
+nothing else, which is not a boundary anyone would accept.
+
+The descent has a depth limit. A crafted image whose child points back at an
+ancestor recursed until it segfaulted - for a tool whose purpose is reading
+damaged images, crashing is the worst available answer. `MAX_TREE_DEPTH` turns
+it into a diagnosis. Found by building the corrupted image, not by reading the
+code.
+
+## File data is not metadata
+
+Two things cost time here and both look correct when wrong:
+
+- the size is not in the inode's fixed part. `j_inode_val_t` is 92 bytes and
+  names no length; that lives in an xfield of type `DSTREAM`. The extent list
+  is not a substitute: the last run is padded to a block boundary, so a
+  100000-byte file has a 102400-byte extent and reading the extents gives the
+  wrong length;
+- xfields are a count, then all the headers, then all the payloads, each padded
+  to eight bytes. Reading them interleaved also parses and produces a name with
+  its first four bytes eaten.
+
+And file *data* blocks are not objects. They have no header and no Fletcher-64,
+so `Container::block` rejects them on a checksum they never had - which surfaces
+as a block number in the billions rather than as a missing checksum.
 
 ## Toolchain habits
 
@@ -163,6 +191,9 @@ the distinction matters: a reader that guesses returns wrong answers that look
 like right ones.
 
 - encrypted volume data (the keybag machinery)
-- object maps with interior nodes
+- compressed file data (`com.apple.decmpfs`) - the bytes are not the file's
+  bytes and the decompressor is not here
+- object maps with interior nodes (the *filesystem* tree's interior nodes are
+  handled; an object map is a different tree)
 - snapshot traversal
 - any writing at all

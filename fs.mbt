@@ -175,41 +175,92 @@ pub fn FileSystem::entries(
   self : FileSystem,
 ) -> Array[DirEntry] raise DecodeError {
   let out : Array[DirEntry] = []
-  self.scan(self.root_block, out)
+  let _ = self.walk(self.root_block, fn(kb : Bytes, vb : Bytes) -> Bool {
+    match parse_drec(kb, vb) {
+      Some(e) => out.push(e)
+      None => ()
+    }
+    false
+  })
   out
 }
 
 ///|
-/// Walks one node and appends its directory records.
+/// Visits every key and value in the tree, descending through interior nodes.
 ///
-/// A leaf yields entries; an interior node yields child block numbers, each of
-/// which is a virtual object id inside the volume and has to be resolved
-/// through the volume's object map before it can be read.
+/// This is the walk `entries`, `inode` and `readlink` all need and none of them
+/// should each re-implement: the descending rule has one correct form -
+/// resolve a child through the *volume's* map - and three copies of it would be
+/// three places to get it wrong.
 ///
-/// The root's block number is physical, because it has already been resolved
-/// through the volume's object map. A child pointer inside an interior node is
-/// a virtual id and would need that same map again; the walk does not do that
-/// yet, so interior nodes are refused rather than followed with the wrong map.
-fn FileSystem::scan(
+/// The visitor returns `true` to stop early, which is what a lookup that has
+/// found its record wants.
+
+///|
+/// The deepest a B-tree here is allowed to be.
+///
+/// A node's level is the height below it, so a legitimate tree of a few
+/// thousand records is two or three levels. A crafted or corrupt tree whose
+/// child resolves back to an ancestor recurses forever, and a decoder that
+/// segfaults on a bad image is worse than one that says the image is bad - a
+/// forensic tool meets damaged images by definition.
+const MAX_TREE_DEPTH : Int32 = 16
+
+///|
+fn FileSystem::walk(
   self : FileSystem,
-  node_oid : Int64,
-  out : Array[DirEntry],
-) -> Unit raise DecodeError {
-  let node = parse_node(self.container.block(node_oid))
-  if node.level != 0 {
-    raise Unsupported(
-      what="a filesystem tree with interior nodes (a multi-level B-tree)",
+  node_block : Int64,
+  visit : (Bytes, Bytes) -> Bool raise DecodeError,
+) -> Bool raise DecodeError {
+  self.walk_at(node_block, visit, 0)
+}
+
+///|
+/// `walk` with a depth counter, so a cycle stops instead of overflowing the
+/// stack.
+fn FileSystem::walk_at(
+  self : FileSystem,
+  node_block : Int64,
+  visit : (Bytes, Bytes) -> Bool raise DecodeError,
+  depth : Int32,
+) -> Bool raise DecodeError {
+  if depth > MAX_TREE_DEPTH {
+    raise Corrupt(
+      what="filesystem tree",
+      detail="descended \{depth} levels; a child pointer is pointing back at an ancestor",
     )
+  }
+  let node = parse_node(self.container.block(node_block))
+  if node.level != 0 {
+    let mut c = 0
+    while c < node.nkeys {
+      let (_key, val) = node.entry(c, 0L, 0L)
+      let vb = val.to_owned()
+      if vb.length() < 8 {
+        raise Corrupt(
+          what="filesystem tree",
+          detail="interior node at block \{node_block} has a \{vb.length()}-byte value, shorter than an oid",
+        )
+      }
+      let child_block = self.volume.resolve(
+        u64_le(vb, 0).reinterpret_as_int64(),
+      )
+      if self.walk_at(child_block, visit, depth + 1) {
+        return true
+      }
+      c = c + 1
+    }
+    return false
   }
   let mut i = 0
   while i < node.nkeys {
     let (key, val) = node.entry(i, 0L, 0L)
-    match parse_drec(key, val) {
-      Some(e) => out.push(e)
-      None => ()
+    if visit(key.to_owned(), val.to_owned()) {
+      return true
     }
     i = i + 1
   }
+  false
 }
 
 ///|

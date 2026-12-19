@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.3.0
+
+File contents, and the tree sizes real volumes have.
+
+### Added
+
+- `FileSystem::read_file(inode)` returns a file's bytes;
+- `FileSystem::inode(inode)` returns the mode, size, name and extent list;
+- `FileSystem::readlink(inode)` returns a symlink's target;
+- descending into a multi-level filesystem tree. A volume with more records
+  than one leaf holds has an interior root, and every child is a virtual id
+  resolved through the volume's object map. A 24 MB volume with 120 files has
+  a level-1 root with 13 children and now reads; before this it was refused as
+  unsupported, which meant the reader worked on small images and nothing else;
+- `--extract=INODE:PATH` on the command line;
+- a depth limit on the descent. A crafted image whose child points back at an
+  ancestor recursed until it segfaulted; for a tool whose job is reading
+  damaged images, that is the worst possible answer, and it is now a diagnosis.
+
+### Notes
+
+Two things about APFS file data that are not obvious and cost time:
+
+- a file's size is not in `j_inode_val_t`. The fixed part is 92 bytes and names
+  no size; the length lives in an xfield of type `DSTREAM`. A reader that stops
+  at the fixed part gets a mode and no length, and the extent list is not a
+  substitute - its last run is padded out to a block boundary, so `big.bin` is
+  100000 bytes inside a 102400-byte extent;
+- an inode's xfields are a count, then all the headers, then all the payloads,
+  each padded to eight bytes. Reading header/payload interleaved also parses
+  and yields a name whose first four bytes have been swallowed as a header.
+
+File *data* blocks are not objects: they carry no 32-byte header and no
+Fletcher-64 checksum. Reading one through the block reader fails a checksum the
+block never had, which is why `Container::raw_block` exists.
+
 ## 0.2.0
 
 The filesystem tree is now reached the way the format says to reach it, and
