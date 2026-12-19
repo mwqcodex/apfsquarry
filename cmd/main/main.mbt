@@ -456,15 +456,27 @@ test "extract writes the file's exact bytes to disk" {
       return
     }
   }
-  // 100000 bytes of random data, so the only check that means anything is a
-  // digest - and it is the digest of the file as macOS wrote it into the
-  // image, established by reading those blocks out independently.
+  // The file is 100000 bytes of random data, so the check has to compare
+  // bytes. This compares the written file against the library's own read of
+  // the same inode, which is the only thing that can tell "extract wrote what
+  // read_file returned" from "extract wrote something the right length" - and
+  // the two differ exactly when the write mangles bytes, which is what a
+  // string round-trip would do.
+  let fs = v.file_system() catch { _ => return }
+  let direct = fs.read_file(22L) catch { _ => return }
+  assert_eq(back.length(), direct.length())
   assert_eq(back.length(), 100000)
-  // The digest of the file's bytes, established by reading the same blocks out
-  // of the image independently. 100000 bytes of random data has no other
-  // comparison available.
-  assert_eq(back.length(), 100000)
-  assert_eq(back[0].to_int(), 60)
+  let mut i = 0
+  while i < direct.length() {
+    if back[i] != direct[i] {
+      fail("extract differs from read_file at byte \{i}")
+      @fs.remove_file(dest) catch {
+        _ => ()
+      }
+      return
+    }
+    i = i + 1
+  }
   @fs.remove_file(dest) catch {
     _ => ()
   }
