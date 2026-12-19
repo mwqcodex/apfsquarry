@@ -87,9 +87,23 @@ pub fn parse_volume(
     )
   }
   let incompat = read_u64_at(bytes, 56L, "apfs_incompatible_features")
-  let omap_oid = read_u64_at(bytes, 120L, "apsb_omap_oid").reinterpret_as_int64()
-  let root_tree_oid = read_u64_at(bytes, 128L, "apsb_root_tree_oid").reinterpret_as_int64()
-  let extentref_tree_oid = read_u64_at(bytes, 136L, "apsb_extentref_tree_oid").reinterpret_as_int64()
+  // These three tree pointers sit eight bytes later in the published
+  // `apfs_superblock_t` (120, 128, 136) than they do in the images this
+  // reader was checked against (128, 136, 144). The published layout has
+  // `apfs_root_tree_type`, `apfs_extentref_tree_type` and
+  // `apfs_snap_meta_tree_type` as three consecutive `u32` between
+  // `apfs_meta_crypto` and `apsb_omap_oid`, and this image agrees with that
+  // for the types at 112..124 - what it does not do is pad before the first
+  // oid. Reading at the published offsets yields `omap_oid = 85` where a
+  // B-tree node's oid lives, and the object map is at 128.
+  //
+  // The offsets below are the ones the bytes support: 128 is a block whose
+  // `OBJECT_TYPE_OMAP` and whose own `oid` equals its block number, 136 is
+  // the oid the volume's object map answers with (1028), and that answer is
+  // the filesystem tree.
+  let omap_oid = read_u64_at(bytes, 128L, "apsb_omap_oid").reinterpret_as_int64()
+  let root_tree_oid = read_u64_at(bytes, 136L, "apsb_root_tree_oid").reinterpret_as_int64()
+  let extentref_tree_oid = read_u64_at(bytes, 144L, "apsb_extentref_tree_oid").reinterpret_as_int64()
   let num_files = read_u64_at(bytes, 176L, "apfs_num_files").reinterpret_as_int64()
   let num_directories = read_u64_at(bytes, 184L, "apfs_num_directories").reinterpret_as_int64()
   let fs_flags = read_u64_at(bytes, 264L, "apfs_fs_flags")

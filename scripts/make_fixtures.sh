@@ -86,24 +86,14 @@ make_populated() {
   echo "wrote populated.raw ($(wc -c < "$dest/populated.raw") bytes)"
 }
 
-# Two fixtures are not images macOS would ever write: they are `populated.raw`
-# with one field changed and the block's checksum recomputed. They exist to
-# reach checks the pristine images cannot - a container with two occupied
-# volume slots, and a superblock whose block size disagrees with the reader's.
-#
-# Each one has to be a *valid* block, or the reader rejects it for the wrong
-# reason and the test passes without testing anything. That is why the
-# checksum is solved rather than left stale: see `fix_block_checksum`.
-make_crafted() {
-  local dest="${1:-$out}"
-  python3 "$here/make_crafted.py" "$dest"
-}
-
-refusal() {
-  local img="$1"
-  ( cd "$root" && moon run cmd/main -- "$img" 2>&1 \
-      | grep -oE 'apfsquarry: .*' | head -1 )
-}
+# Only two images live in `internal/fixtures`, both written by macOS. The
+# damaged variants a test needs - a second occupied volume slot, a superblock
+# whose block size disagrees with the reader's, a map that answers with a valid
+# block of the wrong kind, names that are not ASCII, a volume in the last of
+# the 100 slots - are derived in memory by the tests themselves, in
+# `real_wbtest.mbt` and `unit_wbtest.mbt`. Each is a handful of changed bytes
+# in a 16 MB image; committing the images would be 80 MB for four checks, and
+# a derivation in code is also the version a reader can audit.
 
 describe() {
   local img="$1"
@@ -117,24 +107,16 @@ if [ "${1:-}" = "--check" ]; then
   # The images cannot be reproduced byte-for-byte - every APFS superblock
   # carries a UUID and a transaction id - so what is checked is that the
   # committed fixtures still describe the same volumes as a freshly made one.
-  # The two crafted fixtures are checked the same way, from the fresh
-  # populated image, since that is what they are derived from.
+  # The derived variants are built in memory by the tests, so the fixtures to
+  # check are the two macOS wrote.
   echo "checking that the committed fixtures are still structurally current"
   mkdir -p "$work/regen"
   make_fresh "$work/regen" >/dev/null
   make_populated "$work/regen" >/dev/null
-  python3 "$here/make_crafted.py" "$work/regen" >/dev/null
   failed=0
-  for name in fresh populated two_slots wrong_block_size; do
-    # `wrong_block_size.raw` is meant to be rejected, so what is compared is
-    # the refusal message rather than a volume listing.
-    if [ "$name" = "wrong_block_size" ]; then
-      committed=$(refusal "$out/$name.raw")
-      regen=$(refusal "$work/regen/$name.raw" 2>/dev/null || true)
-    else
-      committed=$(describe "$out/$name.raw")
-      regen=$(describe "$work/regen/$name.raw" 2>/dev/null || true)
-    fi
+  for name in fresh populated; do
+    committed=$(describe "$out/$name.raw")
+    regen=$(describe "$work/regen/$name.raw" 2>/dev/null || true)
     if [ -z "$regen" ]; then
       echo "  $name: could not describe the regenerated image" >&2
       failed=1
@@ -155,5 +137,4 @@ fi
 mkdir -p "$out"
 make_fresh
 make_populated
-make_crafted
 echo "done"

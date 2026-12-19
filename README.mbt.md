@@ -83,13 +83,14 @@ whose wrong answers look like right ones.
 - **File contents.** Names and inodes are read; the bytes behind a file are
   not. The extent records (type 5) are in the same tree and would be the next
   step, but this reader does not decode them yet;
-- **The volume object map.** `apsb_root_tree_oid` is a virtual id that has to
-  be resolved through the volume's own map, and that map's location is reached
-  through a chain this reader does not follow - the `apsb_omap_oid` values in
-  real images do not resolve through the container's map. The filesystem tree
-  is found by scanning for `FSTREE` nodes and taking the highest `xid`
-  instead. That is stated here because it is weaker: it would return a tree
-  the volume has abandoned, and cannot tell two volumes' trees apart.
+- **Filesystem trees with interior nodes.** The volume's own object map *is*
+  followed: `apsb_omap_oid` gives the map, its B-tree root answers for the
+  virtual id in `apsb_root_tree_oid`, and the result is checked to be a node of
+  type `OBJECT_TYPE_BTREE` with subtype `OBJECT_TYPE_FSTREE` before it is used.
+  What is not implemented is descending below that node: a child pointer inside
+  an interior node is another virtual id, and a multi-level filesystem tree is
+  reported as unsupported rather than read with the wrong map. Every volume
+  this reader has been pointed at has a single-leaf tree.
 
 ## Checksums are the point
 
@@ -124,7 +125,21 @@ object map says object 1026 lives at - block **90** in the fixture.
 There are two maps and they are not interchangeable: the container's answers
 questions about volume superblocks, and each volume's answers questions about
 everything inside that volume. Resolving a file's inode through the container's
-map returns a plausible block number that is wrong.
+map returns a plausible block number that is wrong. The reader follows both,
+each in its own place: `container.mbt` for `nx_fs_oid`, `fs.mbt` for
+`apsb_root_tree_oid`. They share one search function because the key and value
+types are the same - a second copy would be a second place for the value-offset
+rule to be wrong.
+
+The chain is worth stating because it is not the obvious one. `apsb_omap_oid`
+is a *physical* block number: an object map cannot be found by a lookup inside
+itself, so the format fixes it in place. Only the map's B-tree root answers by
+virtual id. In the fixture the volume superblock at block 90 names map block
+85, and querying that map for oid 1028 returns block 89 - a node of subtype
+`OBJECT_TYPE_FSTREE`. An older superblock in the same image names a different
+map and gets a different tree at the same oid, which is what makes the chain
+observable: a reader that scanned for the highest `xid` would return the newest
+tree for every superblock and look correct on the newest one.
 
 ## Layout of the library
 
@@ -135,6 +150,7 @@ map returns a plausible block number that is wrong.
 | `btree.mbt` | the B-tree node layout, both key/value forms |
 | `container.mbt` | `NXSB`, the container object map, volume lookup |
 | `volume.mbt` | `APSB`, volume fields |
+| `fs.mbt` | the volume's object map, `FSTREE` records, directory entries |
 
 The split follows the format, not the file sizes: a bug in the checksum is not
 a bug in the B-tree, and a test that fails should say which layer it was in.
@@ -146,12 +162,13 @@ moon test --target native
 moon test --target wasm-gc
 ```
 
-42 tests: 12 that read the committed images and exercise the format end to
-end, 22 that cover the edges the fixtures do not reach, and 8 for the command
+52 tests: 18 that read the committed images and exercise the format end to
+end, 26 that cover the edges the fixtures do not reach, and 8 for the command
 line. The edge cases are every error variant
 rendered, a block size of zero, a negative block number, an unmapped virtual
 object id, an entry index past the end of a node, a block that verifies but is
-too short for its header.
+too short for its header, and the length boundaries on a directory record's
+key and value.
 
 Both backends, because `Int` is 32 bits on one and 64 on the other, and every
 offset here is an `Int64` precisely so that the two agree.
@@ -160,6 +177,17 @@ The fixtures in `internal/fixtures` were written by macOS: `fresh.raw` by
 `hdiutil create -fs APFS` as a whole-disk image, and `populated.raw` cut from
 the partition device of a volume with directories, a symlink and a 100 KB
 file. `scripts/make_fixtures.sh` regenerates them on macOS.
+
+Five more variants are *not* committed as images. Each is `populated.raw`
+with a handful of bytes changed and that block's checksum recomputed, and each
+is built in memory by the test that needs it: a second occupied `nx_fs_oid`
+slot, a superblock whose block size disagrees with the reader's, a volume map
+that answers with a valid block of the wrong kind, three names rewritten in
+place to reach the 2-byte, 3-byte and invalid UTF-8 paths, and the only volume
+moved to slot 99 of 100. They exist because a real image cannot reach the
+check they reach. Committing them would be 80 MB for four checks - and the
+derivation in code is the version a reader can audit, which a binary diff is
+not.
 
 The tests that matter are the ones that use those bytes rather than bytes
 assembled by hand. Three bugs were found by reading those bytes by hand, and
@@ -180,16 +208,21 @@ None of those are visible to a fixture written by someone who already believes
 they know the layout.
 
 Writing the tests afterwards is a hazard, and this suite has been audited for
-it. The audit mutated each guard in turn and checked that a test went red. Two
-guards turned out to have no test that could catch them, because no fixture
-reached them:
+it. The audit mutated each guard in turn and checked that a test went red. The
+surviving mutations were all one of two things, and telling them apart matters:
 
-- the "keep the newest xid" rule in the object map. Every container this
-  reader has met has one mapping per object, so the tie-break never ran. It is
-  now a separate function with its own tests;
-- the variable-size branch of `entry`, which the filesystem tree needs and the
-  object map never uses. It is now tested against a real filesystem-tree node
-  from the image.
+- **a real gap.** The "keep the newest xid" rule in the object map, the
+  variable-size branch of `entry`, the ten-bit name-length mask, and the loop
+  bound over `nx_fs_oid`. Each had no input that could reach it. The first two
+  now have tests against real nodes; the mask needed a name longer than 32
+  bytes, which no macOS-made fixture has, so it is tested on constructed key
+  bytes; the loop bound needed `last_slot.raw`;
+- **an equivalent mutant.** Reading the table of contents' two halves as one
+  run, or overrunning `nx_fs_oid` by one slot, happens to find the same answer:
+  the bytes past the end are zero. A mutation that survives because the program
+  is still correct has not found a bug, and chasing it with a fixture that
+  cannot exist would be worse than leaving it. Those cases are written down
+  here rather than papered over.
 
 Three tests also turned out not to test what their names said: one asserted
 that a bad block size was refused but the checksum fired first; one was named

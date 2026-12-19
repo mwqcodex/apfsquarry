@@ -109,6 +109,9 @@ fn print_tree(v : @lib.Volume) -> Unit {
       return
     }
   }
+  // Both numbers, because they are the two ends of one lookup: the id the
+  // volume superblock names and the block the volume's object map answers with.
+  println("  fs tree: oid \{fs.root_oid} at block \{fs.root_block}")
   println("  entries: \{entries.length()}")
   for e in entries {
     let kind = match e.kind {

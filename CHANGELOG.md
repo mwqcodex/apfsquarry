@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.2.0
+
+The filesystem tree is now reached the way the format says to reach it, and
+five checks that had no input now have one.
+
+### Added
+
+- the volume's own object map: `apsb_omap_oid` -> `omap_phys_t.om_tree_oid` ->
+  the map answers for `apsb_root_tree_oid` -> a physical block, which is then
+  checked to be an `OBJECT_TYPE_BTREE` with subtype `OBJECT_TYPE_FSTREE`
+  before it is read. This replaces the scan over the container that took the
+  highest-`xid` `FSTREE` node, which returned the newest tree in the
+  *container* rather than the one belonging to the volume being read;
+- `FileSystem` carries both `root_oid` (the virtual id the superblock names)
+  and `root_block` (what the map answered), so an error can quote the field an
+  operator can find on disk;
+- tests for the UTF-8 decoder's 2-byte, 3-byte and invalid-input paths, the
+  resolved-block type check, and the `nx_fs_oid` boundary at slot 99 of 100.
+  Each needs an image macOS would never write, so each is derived in memory
+  from `populated.raw` by changing a few bytes and recomputing that block's
+  checksum, rather than committed as another 16 MB file.
+
+### Changed
+
+- the three tree pointers in the volume superblock are read at 128, 136 and
+  144, which is where these images hold them, not the 120, 128 and 136 the
+  published field sizes add up to. The comment in `volume.mbt` records the
+  disagreement rather than claiming it does not exist;
+- both object maps are searched by one function. They hold the same key and
+  value types, and a second copy would be a second place for the value-offset
+  rule to be wrong.
+
+### Fixed
+
+- a directory record's name-length mask is ten bits. A five-bit mask is right
+  for every name under 32 bytes, which is every name macOS wrote in these
+  fixtures, so nothing failed and long names were silently truncated.
+
 ## 0.1.0
 
 First release. Reads APFS containers, volumes and directory entries from a
@@ -32,13 +70,10 @@ wrong answers look like right ones.
   not implemented.
 - **File contents.** Directory entries are read; the bytes behind a file are
   not. The extent records are in the same tree and are not decoded yet.
-- **The volume object map.** `apsb_root_tree_oid` is a virtual object id that
-  has to be resolved through the volume's own map, and that map's location is
-  reached through a chain this release does not follow. The filesystem tree is
-  found instead by scanning the container for `FSTREE` nodes and taking the
-  highest `xid`. That is weaker: it would return a tree the volume has
-  abandoned, and cannot tell two volumes' trees apart in a multi-volume
-  container.
+- **Multi-level filesystem trees.** The volume's object map is followed, but a
+  child pointer inside an interior node is another virtual id and is reported
+  as unsupported rather than resolved. Every volume here has a single-leaf
+  tree.
 - **Object maps with interior nodes**, **snapshot traversal**, and **writing**.
 
 ### Notes for anyone reading this later

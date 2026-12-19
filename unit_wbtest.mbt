@@ -96,21 +96,27 @@ test "a block size of zero is refused" {
 
 ///|
 test "a block size that disagrees with the superblock is refused" {
-  // This fixture is `fresh.raw` with its `nx_block_size` field rewritten to
-  // 512 and the block's checksum recomputed, so the checksum verifies and the
-  // only thing wrong is the block size. The previous version of this test
-  // passed the real image with 8192 and asserted "it failed" - which it did,
-  // but in the checksum, not in the block-size check the test is named for.
-  // A test that cannot tell those two failures apart does not test either.
-  let image = match fixture("wrong_block_size.raw") {
+  // `nx_block_size` at byte 36 is rewritten to 512 and the block's checksum is
+  // recomputed, so the checksum verifies and the only thing wrong is the block
+  // size. The previous version of this test passed the real image with 8192
+  // and asserted "it failed" - which it did, but in the checksum, not in the
+  // block-size check the test is named for. A test that cannot tell those two
+  // failures apart does not test either.
+  let source = match fixture("populated.raw") {
     Some(b) => b
     None => {
-      println("skipping: wrong_block_size.raw not present")
+      println("skipping: populated.raw not present")
       return
     }
   }
-  // This fixture is a bare container (cut from `populated.raw`), so the
-  // superblock is at byte 0.
+  let mutable = editable(source)
+  mutable[36] = b'\x00'
+  mutable[37] = b'\x02'
+  mutable[38] = b'\x00'
+  mutable[39] = b'\x00'
+  refix_checksum_at(mutable, 0, 4096)
+  let image = mutable.unsafe_reinterpret_as_bytes()
+  // The fixture is a bare container, so the superblock is at byte 0.
   let outcome = try_fail(() => read_container_at(image, 0L, 4096L))
   match outcome {
     Ok(_) =>
@@ -438,5 +444,160 @@ test "the object map reports no mapping rather than block zero" {
         Corrupt(what~, ..) => assert_eq(what, "object map")
         _ => fail("expected Corrupt about the object map, got \{e.to_string()}")
       }
+  }
+}
+
+///|
+/// Builds a `j_drec_hashed_key_t` for a directory record.
+///
+/// The key is the 64-bit word (inode in the low 60 bits, record type in the
+/// top 4), then a 32-bit `name_len_and_hash`, then the name including its
+/// trailing NUL. `name_len` is what the reader masks out of the second word,
+/// so a key built here with a wrong length is exactly the input the length
+/// check exists for.
+fn drec_key(inode : UInt64, name_len : UInt32, name : Bytes) -> Bytes {
+  let out : FixedArray[Byte] = FixedArray::make(12 + name.length(), b'\x00')
+  let word = (RECORD_TYPE_DIR_REC << OBJ_TYPE_SHIFT) | inode
+  let mut i = 0
+  while i < 8 {
+    out[i] = ((word >> (8 * i)).to_int() & 0xFF).to_byte()
+    i = i + 1
+  }
+  i = 0
+  while i < 4 {
+    out[8 + i] = (name_len >> (8 * i)).reinterpret_as_int().to_byte()
+    i = i + 1
+  }
+  i = 0
+  while i < name.length() {
+    out[12 + i] = name[i]
+    i = i + 1
+  }
+  out.unsafe_reinterpret_as_bytes()
+}
+
+///|
+/// Builds a `j_drec_val_t`: file id (8), date added (8), flags (2).
+fn drec_val(file_id : UInt64, date_added : UInt64, flags : Int32) -> Bytes {
+  let out : FixedArray[Byte] = FixedArray::make(18, b'\x00')
+  let mut i = 0
+  while i < 8 {
+    out[i] = ((file_id >> (8 * i)).to_int() & 0xFF).to_byte()
+    out[8 + i] = ((date_added >> (8 * i)).to_int() & 0xFF).to_byte()
+    i = i + 1
+  }
+  out[16] = (flags & 0xFF).to_byte()
+  out[17] = ((flags >> 8) & 0xFF).to_byte()
+  out.unsafe_reinterpret_as_bytes()
+}
+
+///|
+test "a directory record decodes to the entry its bytes describe" {
+  let key = drec_key(2UL, 6U, b"a.txt\x00")
+  let val = drec_val(20UL, 0x1122_3344_5566_7788UL, 8)
+  let decoded = parse_drec(key, val)
+  let entry = match decoded {
+    Some(e) => e
+    None => {
+      fail("a well-formed directory record was rejected")
+      return
+    }
+  }
+  assert_eq(entry.parent, 2L)
+  assert_eq(entry.name, "a.txt")
+  assert_eq(entry.file_id, 20L)
+  assert_eq(entry.date_added, 0x1122_3344_5566_7788UL)
+  match entry.kind {
+    File => ()
+    _ => fail("flags 8 is DREC_TYPE_FILE")
+  }
+}
+
+///|
+test "the record type in the key decides whether a record is a name" {
+  // The low 60 bits are the same in both, so a reader that forgot to look at
+  // the top four would see a name record in an inode record. That is the
+  // mistake that puts an inode in a directory listing as if it were a file.
+  let key = drec_key(20UL, 6U, b"a.txt\x00")
+  // Rebuild the same bytes with the type changed to an inode record.
+  let words = drec_key(20UL, 6U, b"a.txt\x00")
+  let patched : FixedArray[Byte] = FixedArray::make(words.length(), b'\x00')
+  let mut i = 0
+  while i < words.length() {
+    patched[i] = words[i]
+    i = i + 1
+  }
+  patched[7] = b'\x30' // record type 3 in the top four bits
+  let val = drec_val(20UL, 0UL, 8)
+  assert_true(parse_drec(key, val) is Some(_))
+  assert_true(parse_drec(patched.unsafe_reinterpret_as_bytes(), val) is None)
+}
+
+///|
+test "a directory record with a nonsense name length is skipped" {
+  let val = drec_val(20UL, 0UL, 8)
+  // A name length of zero: a record with no name is not a name.
+  let zero = drec_key(2UL, 0U, b"\x00")
+  assert_true(parse_drec(zero, val) is None)
+  // A name length that runs past the end of the key: the slice would panic,
+  // so it has to be refused before the slice is taken.
+  let long = drec_key(2UL, 4095U, b"ab\x00")
+  assert_true(parse_drec(long, val) is None)
+}
+
+///|
+test "a directory record with too few bytes is skipped" {
+  // A key shorter than its own fixed fields. Reading the length word out of
+  // it would read a neighbouring record's bytes.
+  let short_key = drec_key(2UL, 6U, b"a.t\x00")
+  let val = drec_val(20UL, 0UL, 8)
+  assert_true(parse_drec(short_key, val) is None)
+  // A value one byte short of `j_drec_val_t`. 18 bytes is the size; 17 is a
+  // truncated record, and the difference between accepting and refusing it
+  // is whether the flags word is read from inside the record or past it.
+  let key = drec_key(2UL, 6U, b"a.txt\x00")
+  let short_val = drec_val(20UL, 0UL, 8)
+  let cut : FixedArray[Byte] = FixedArray::make(17, b'\x00')
+  let mut i = 0
+  while i < 17 {
+    cut[i] = short_val[i]
+    i = i + 1
+  }
+  // 18 bytes is accepted, 17 is not. Asserting both is what makes the
+  // boundary a boundary rather than a line that happens to be off by one.
+  assert_true(parse_drec(key, short_val) is Some(_))
+  assert_true(parse_drec(key, cut.unsafe_reinterpret_as_bytes()) is None)
+}
+
+///|
+test "a name longer than the mask's low bits still decodes whole" {
+  // `name_len_and_hash` splits into a 10-bit length and a 22-bit hash, so the
+  // mask has to be ten bits wide. A five-bit mask - `0x1F` - is right for
+  // every name under 32 bytes and silently truncates the rest, which no
+  // fixture would show: the longest name macOS wrote here is 18 bytes.
+  //
+  // 40 bytes is longer than any name the fixtures hold and well inside the
+  // format's 255-byte limit, so this is the input that tells the two masks
+  // apart.
+  let long_name = "a-long-name-that-exceeds-thirty-two-bytes-exactly"
+  let name_bytes : FixedArray[Byte] = FixedArray::make(
+    long_name.length() + 1,
+    b'\x00',
+  )
+  let mut i = 0
+  while i < long_name.length() {
+    name_bytes[i] = long_name[i].to_int().to_byte()
+    i = i + 1
+  }
+  let key = drec_key(
+    2UL,
+    (long_name.length() + 1).reinterpret_as_uint(),
+    name_bytes.unsafe_reinterpret_as_bytes(),
+  )
+  let val = drec_val(20UL, 0UL, 8)
+  let decoded = parse_drec(key, val)
+  match decoded {
+    None => fail("a 52-byte name is a legal name")
+    Some(e) => assert_eq(e.name, long_name)
   }
 }

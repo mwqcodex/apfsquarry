@@ -293,7 +293,7 @@ pub fn Container::virtual_to_physical(
   // fixed-size, so those are preferred when present.
   let key_len = if node.key_size > 0L { node.key_size } else { 16L }
   let val_len = if node.val_size > 0L { node.val_size } else { 16L }
-  self.search_map(node, oid, key_len, val_len)
+  search_map(node, oid, key_len, val_len)
 }
 
 ///|
@@ -307,8 +307,10 @@ pub fn Container::virtual_to_physical(
 /// reader has been pointed at has a map with a single leaf root; a map large
 /// enough to need interior nodes is reported as unsupported rather than
 /// searched wrongly.
-fn Container::search_map(
-  _self : Container,
+///
+/// The same search serves both maps in a container: they hold the same key and
+/// value types, and the only difference is which node is handed in.
+fn search_map(
   node : BTreeNode,
   oid : Int64,
   key_len : Int64,

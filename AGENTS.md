@@ -69,7 +69,7 @@ author's machine only.
 ## The audit, and what it found
 
 The tests were written after the reader, which is backwards. An audit mutated
-each guard and checked a test went red. Two guards had no test that could
+each guard and checked a test went red. Four guards had no test that could
 reach them:
 
 - **`pick_newer`, the object-map tie-break.** Every container here has one
@@ -78,12 +78,19 @@ reach them:
 - **`entry`'s variable-size branch.** The object map is fixed-size; the
   filesystem tree is not. Block 122 of `populated.raw` is a real variable-size
   node with 36 entries and is what the test uses.
+- **the ten-bit name-length mask.** Every name macOS wrote here is under 32
+  bytes, so a five-bit mask gives the same answer on every fixture. Reaching
+  it needs a name of 33 bytes or more, which is built from key bytes in
+  `unit_wbtest.mbt` rather than hunted for in an image.
+- **the `nx_fs_oid` loop bound.** Every real container has its volume in slot
+  0, so `slot < 99` and `slot < 100` read the same thing. The test moves the
+  only volume to slot 99 in memory.
 
 Three tests also did not test what they were named for:
 
 - "a block size that disagrees with the superblock": passed the real image at
-  the wrong size, and the *checksum* failed first. `wrong_block_size.raw`
-  (checksum recomputed) is what reaches the block-size check.
+  the wrong size, and the *checksum* failed first. Rewriting `nx_block_size`
+  and recomputing the block's checksum is what reaches the block-size check.
 - "a block that verifies but is too short for its header": the block was 4096
   bytes. Split into two tests, one for the all-ones checksum and one for a
   block with no room for its own checksum.
@@ -114,23 +121,31 @@ is still the same length. Assert a field whose value is independently known:
 `file_id == 3` is `PRIV_DIR_INO_NUM`, `paddr == 131` is the block that holds
 the tree.
 
-## The volume object map is not implemented
+## The volume object map, and the offsets it cost
 
 `apsb_root_tree_oid` is a virtual id resolved through the **volume's** map,
-which is not the container's. The `apsb_omap_oid` values in real images
-(`0x4000000240000002`) do not resolve through the container map, so this
-reader does not know where the volume map lives. `newest_fs_tree` scans the
-container for `FSTREE` nodes and takes the highest `xid`.
+which is not the container's. The chain is
+`apsb_omap_oid` -> `omap_phys_t.om_tree_oid` -> query the map for
+`apsb_root_tree_oid` -> physical block. `apsb_omap_oid` is physical because an
+object map cannot be found by a lookup inside itself.
 
-That is a stand-in, and it is weaker in three ways worth remembering:
+Getting this right meant moving three offsets. The published
+`apfs_superblock_t` puts `apsb_omap_oid`, `apsb_root_tree_oid` and
+`apsb_extentref_tree_oid` at 120, 128 and 136; the images this reader was
+checked against hold them at **128, 136 and 144**. Reading 120 yields the
+`omap_phys_t` header word of a *different* object, which is a plausible block
+number, so nothing fails - it just resolves to the wrong thing. The offsets
+here are the ones the bytes support, and the comment in `volume.mbt` says so
+rather than claiming agreement with the reference.
 
-- it returns the newest tree in the container, which may belong to another
-  volume in a multi-volume container;
-- it returns a tree the volume has abandoned, if a newer one exists elsewhere;
-- it costs a full container scan per call.
+The `FileSystem` type keeps both numbers: `root_oid` is what the superblock
+names, `root_block` is what the map answered. Error messages quote the oid
+because that is the field an operator can find on disk.
 
-Replacing it is the single highest-value change left: follow
-`apsb_omap_oid` -> volume omap -> `apsb_root_tree_oid`.
+What is still missing is descending into a *multi-level* filesystem tree: a
+child pointer in an interior node is another virtual id and needs the same map
+again. Every volume here has a single-leaf tree, so that path raises
+`Unsupported` rather than being written blind.
 
 ## Toolchain habits
 

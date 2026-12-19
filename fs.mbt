@@ -76,68 +76,93 @@ const DREC_TYPE_MASK : Int32 = 0xF
 ///|
 /// A volume's filesystem tree, ready to scan.
 ///
-/// The tree is walked from its root node down to the leaves. Every APFS
-/// volume this reader has met has a single-leaf tree, but the walk handles
-/// interior nodes: a node whose `level` is not zero holds child block numbers
-/// in its values, and those are virtual object ids resolved through the
-/// volume's own object map.
+/// Two numbers describe the same tree from different directions: `root_oid` is
+/// the virtual id `apsb_root_tree_oid` gives, and `root_block` is where the
+/// volume's object map says that id lives. Keeping both is deliberate - an
+/// error message quoting the id matches the on-disk field, while a block
+/// number is what a reader has to be handed to fetch the bytes.
+///
+/// The walk reads leaf nodes only. An interior node holds virtual child ids
+/// that the volume's own object map has to resolve, and resolving them is the
+/// next step rather than something this type already does; asking one for its
+/// entries raises `Unsupported` instead of returning the wrong blocks.
 pub(all) struct FileSystem {
   container : Container
   volume : Volume
-  root_tree_oid : Int64
+  root_oid : Int64
+  root_block : Int64
 }
 
 ///|
 /// Reads a volume's filesystem tree.
 pub fn Volume::file_system(self : Volume) -> FileSystem raise DecodeError {
-  let oid = self.newest_fs_tree()
-  { container: self.container, volume: self, root_tree_oid: oid, }
+  let block = self.fs_tree()
+  {
+    container: self.container,
+    volume: self,
+    root_oid: self.root_tree_oid,
+    root_block: block,
+  }
 }
 
 ///|
-/// Finds the newest filesystem tree in the container and returns its block.
+/// Resolves a virtual object id through the volume's own object map.
 ///
-/// The proper path is `apsb_root_tree_oid` resolved through the volume's own
-/// object map, and that map is itself reached through a chain this reader does
-/// not follow yet: the `apsb_omap_oid` values in real images
-/// (`0x4000000240000002`) do not resolve through the container's map, so the
-/// volume map's location is not known here.
+/// There are two maps in an APFS container and they answer different
+/// questions: the container's resolves volume superblocks, a volume's
+/// resolves everything inside that volume. Using either for the other returns
+/// a block number that is plausible and wrong.
 ///
-/// Scanning the container for `FSTREE` nodes and taking the highest `xid`
-/// finds the newest tree without that lookup. It is a weaker guarantee - it
-/// would return a tree the volume has since abandoned, and in a container
-/// with several volumes it cannot tell whose tree it found - and that is
-/// stated rather than hidden. `root_tree_oid` stays in `FileSystem` so the
-/// proper lookup can replace this without changing callers.
-fn Volume::newest_fs_tree(self : Volume) -> Int64 raise DecodeError {
-  let c = self.container
-  let mut best : Int64 = -1L
-  let mut best_xid : UInt64 = 0UL
-  let mut n = 0L
-  while n < c.block_count {
-    let probe = c.block(n) catch {
-      _ => {
-        // A block that does not verify is not a candidate. Skipping keeps one
-        // damaged block from hiding the whole volume.
-        n = n + 1L
-        continue
-      }
-    }
-    if probe.type_code() == FS_BTREE_TYPE && probe.subtype == FS_TREE_SUBTYPE {
-      if best == -1L || probe.xid > best_xid {
-        best = n
-        best_xid = probe.xid
-      }
-    }
-    n = n + 1L
-  }
-  if best == -1L {
+/// The volume map's location comes from `apsb_omap_oid`, which is a *physical*
+/// block number: an object map cannot be found by a lookup in itself, so the
+/// format fixes it in place. Its B-tree root then answers for every virtual
+/// id in the volume.
+fn Volume::resolve(self : Volume, oid : Int64) -> Int64 raise DecodeError {
+  let map = self.container.block(self.omap_oid)
+  // `omap_phys_t`: after the 32-byte object header come `om_flags`,
+  // `om_snap_count`, `om_tree_type`, `om_snapshot_tree_type`, then
+  // `om_tree_oid`.
+  let c = Cursor::new(map.bytes)
+  c.skip(OBJ_HEADER_SIZE, "omap object header")
+  let _flags = c.u32("om_flags")
+  let _snap_count = c.u32("om_snap_count")
+  let _tree_type = c.u32("om_tree_type")
+  let _snap_tree_type = c.u32("om_snapshot_tree_type")
+  let tree_oid = c.u64("om_tree_oid").reinterpret_as_int64()
+  // The map is shape-identical to the container's - `omap_key_t` in,
+  // `omap_val_t` out - so the same search reads it. A second implementation
+  // here would be a second place for the value-offset rule to be wrong.
+  let node = parse_node(self.container.block(tree_oid))
+  let key_len = if node.key_size > 0L { node.key_size } else { 16L }
+  let val_len = if node.val_size > 0L { node.val_size } else { 16L }
+  search_map(node, oid, key_len, val_len)
+}
+
+///|
+/// Finds the volume's filesystem tree.
+///
+/// `apsb_root_tree_oid` is a virtual object id, so it is resolved through the
+/// volume's own object map and the result is a physical block. The map is
+/// reached from `apsb_omap_oid`, which is physical and can be read directly.
+///
+/// This replaces an earlier scan over every block of the container, which
+/// took the highest-`xid` `FSTREE` node it found. That scan could not tell
+/// two volumes' trees apart and could return a tree the volume had abandoned.
+///
+/// The resolved block is checked against the header before it is used: a map
+/// that answers with the wrong block still answers with *a* block, and reading
+/// a volume's inode table out of a snapshot metadata block would look like a
+/// filesystem with no files rather than like a bug.
+fn Volume::fs_tree(self : Volume) -> Int64 raise DecodeError {
+  let paddr = self.resolve(self.root_tree_oid)
+  let node = self.container.block(paddr)
+  if node.type_code() != FS_BTREE_TYPE || node.subtype != FS_TREE_SUBTYPE {
     raise Corrupt(
-      what="volume",
-      detail="no B-tree node with the FSTREE subtype was found in the container",
+      what="volume object map",
+      detail="root tree oid \{self.root_tree_oid} resolves to block \{paddr}, which is not a filesystem tree",
     )
   }
-  best
+  paddr
 }
 
 ///|
@@ -150,7 +175,7 @@ pub fn FileSystem::entries(
   self : FileSystem,
 ) -> Array[DirEntry] raise DecodeError {
   let out : Array[DirEntry] = []
-  self.scan(self.root_tree_oid, out)
+  self.scan(self.root_block, out)
   out
 }
 
@@ -161,21 +186,15 @@ pub fn FileSystem::entries(
 /// which is a virtual object id inside the volume and has to be resolved
 /// through the volume's object map before it can be read.
 ///
-/// The child oids are resolved with `Container::virtual_to_physical`, which
-/// uses the *container's* map. That is right for the volume superblock and
-/// wrong for everything below it: a volume has its own map and the two are
-/// not interchangeable. Interior nodes are therefore reported as unsupported
-/// rather than read wrongly - the same choice the container map makes, for
-/// the same reason.
+/// The root's block number is physical, because it has already been resolved
+/// through the volume's object map. A child pointer inside an interior node is
+/// a virtual id and would need that same map again; the walk does not do that
+/// yet, so interior nodes are refused rather than followed with the wrong map.
 fn FileSystem::scan(
   self : FileSystem,
   node_oid : Int64,
   out : Array[DirEntry],
 ) -> Unit raise DecodeError {
-  // The root's block number came from the scan in `newest_fs_tree`, so it is
-  // physical. A child pointer inside an interior node is a virtual id and
-  // would need the volume's map, which is why interior nodes are refused
-  // rather than followed.
   let node = parse_node(self.container.block(node_oid))
   if node.level != 0 {
     raise Unsupported(
