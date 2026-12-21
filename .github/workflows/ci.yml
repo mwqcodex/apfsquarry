@@ -7,34 +7,13 @@ on:
   workflow_dispatch:
 
 jobs:
-  test:
-    name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # Linux is the interesting case: it has no hdiutil and no APFS
-        # toolchain, so it proves the reader stands on its own and that the
-        # committed fixtures are enough to verify it. macOS is included
-        # because that is where the fixtures came from and it is the platform
-        # a macOS-oriented reader will actually run on.
-        #
-        # macOS runners are queued on a separate, smaller pool and a job can
-        # fail with "not acquired by Runner of type hosted" when GitHub is
-        # busy - a capacity problem that says nothing about the code. That
-        # happened once here and turned the badge red for 15 minutes. The
-        # macOS leg is therefore allowed to fail without failing the run, and
-        # the fixtures job below still exercises the generator on macOS when
-        # someone asks for it.
-        os: [ubuntu-latest, macos-latest]
-        include:
-          - os: ubuntu-latest
-            required: true
-          - os: macos-latest
-            required: false
-    # A queued-out macOS runner must not turn the badge red. See the matrix
-    # comment above.
-    continue-on-error: ${{ !matrix.required }}
+  # Linux is the interesting case: it has no hdiutil and no APFS toolchain, so
+  # it proves the reader stands on its own and that the committed fixtures are
+  # enough to verify it. This job is the one that gates the badge.
+  linux:
+    name: test (ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -74,6 +53,68 @@ jobs:
           moon run cmd/main -- internal/fixtures/fresh.raw
           moon run cmd/main -- internal/fixtures/populated.raw
 
+  # macOS is included because that is where the fixtures came from and it is
+  # the platform a macOS-oriented reader will actually run on.
+  #
+  # macOS runners are queued on a separate, smaller pool. A job there can sit
+  # for fifteen minutes and then be *cancelled* by GitHub - a capacity problem
+  # that says nothing about the code - and `continue-on-error` does not cover a
+  # cancellation, only a failure. So this job is allowed to fail (the `gate` job
+  # below does not look at it) and has a timeout, which turns a hang into a
+  # failure quickly rather than late.
+  macos:
+    name: test (macos)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MoonBit
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> $GITHUB_PATH
+
+      - name: Update dependencies
+        run: moon update
+
+      - name: Check formatting
+        run: moon fmt --check
+
+      - name: Check
+        run: moon check --deny-warn
+
+      - name: Test (native)
+        run: moon test --target native
+
+      - name: Test (wasm-gc)
+        run: moon test --target wasm-gc
+
+      - name: Read the committed fixtures
+        run: |
+          moon run cmd/main -- internal/fixtures/fresh.raw
+          moon run cmd/main -- internal/fixtures/populated.raw
+
+  # The status the badge shows. It depends on the Linux job, which is required,
+  # and reports the macOS job without being failed by it. Without this the run
+  # goes red whenever GitHub cancels a queued macOS runner, which is a fact
+  # about GitHub's queue rather than about this repository - and a badge that
+  # goes red for that reason stops being read.
+  gate:
+    name: required checks
+    needs: [linux, macos]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report
+        run: |
+          echo "linux: ${{ needs.linux.result }}"
+          echo "macos: ${{ needs.macos.result }} (informational)"
+          if [ "${{ needs.linux.result }}" != "success" ]; then
+            echo "the required Linux job did not pass" >&2
+            exit 1
+          fi
+
   fixtures:
     name: fixtures still regenerate
     runs-on: macos-latest
@@ -81,6 +122,7 @@ jobs:
     # fixtures are committed, and a failure here means the *generator* broke,
     # not that a pull request did.
     if: github.event_name == 'workflow_dispatch'
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
