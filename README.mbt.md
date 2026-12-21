@@ -1,8 +1,9 @@
 # apfsquarry
 
 Reads Apple File System (APFS) disk images in pure MoonBit: containers,
-checkpoints, volumes, and the object maps that connect them. No macOS, no
-`mount`, no Apple framework.
+checkpoints, volumes, both object maps, B-trees, every name in the directory
+tree, and the bytes behind every file. No macOS, no `mount`, no Apple
+framework, no FUSE.
 
 APFS is the filesystem behind every Mac boot volume, every external drive
 macOS formats, and every iOS device backup. Reading one without mounting it is
@@ -14,12 +15,11 @@ driver with a C++ dependency. This is neither.
 
 ```
 $ moon run cmd/main -- --list internal/fixtures/populated.raw
-$ moon run cmd/main -- --extract=22:/tmp/big.bin internal/fixtures/populated.raw
-internal/fixtures/fresh.raw: 8388608 bytes
-container at byte 20480
+internal/fixtures/populated.raw: 16736256 bytes
+container at byte 0
   block size:  4096
-  blocks:      2038
-  next xid:    3
+  blocks:      4086
+  next xid:    7
   volumes:     1
 
 volume 0: Pop
@@ -28,7 +28,8 @@ volume 0: Pop
   directories: 6
   encrypted:   false
   case-insensitive: true
-  fs tree oid: 138
+  fs tree oid: 1028
+  fs tree: oid 1028 at block 137
   entries: 12
     1/private-dir  d  inode 3
     1/root  d  inode 2
@@ -37,9 +38,17 @@ volume 0: Pop
     2/a.txt  f  inode 20
     2/.fseventsd  d  inode 16
     16/fseventsd-uuid  f  inode 17
+    16/0000000007107c6e  f  inode 24
+    16/0000000007107c6f  f  inode 25
     18/deep  d  inode 19
     18/b.txt  f  inode 21
     19/big.bin  f  inode 22
+```
+```
+$ moon run cmd/main -- --extract=22:/tmp/big.bin internal/fixtures/populated.raw
+  extract: inode 22 (big.bin) -> /tmp/big.bin (100000 bytes)
+$ shasum -a 256 /tmp/big.bin
+f6e11f58a29c75773af6311623cf103268a536cb3d0b7bef268f1a95a1005909  /tmp/big.bin
 ```
 
 ## What it reads
@@ -224,7 +233,7 @@ surviving mutations were all one of two things, and telling them apart matters:
   bound over `nx_fs_oid`. Each had no input that could reach it. The first two
   now have tests against real nodes; the mask needed a name longer than 32
   bytes, which no macOS-made fixture has, so it is tested on constructed key
-  bytes; the loop bound needed `last_slot.raw`;
+  bytes; the loop bound needed the volume moved to the last slot;
 - **an equivalent mutant.** Reading the table of contents' two halves as one
   run, or overrunning `nx_fs_oid` by one slot, happens to find the same answer:
   the bytes past the end are zero. A mutation that survives because the program
@@ -235,8 +244,8 @@ surviving mutations were all one of two things, and telling them apart matters:
 Three tests also turned out not to test what their names said: one asserted
 that a bad block size was refused but the checksum fired first; one was named
 for a short block and used a full one; one claimed the usage text was printed
-and never observed it. Those are fixed, and `wrong_block_size.raw` exists so
-the block-size check can be reached at all.
+and never observed it. Those are fixed, and the block size is now rewritten
+with its checksum recomputed so the block-size check can be reached at all.
 
 ## Reference
 
