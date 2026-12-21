@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.1
+
+Exit codes and a range check, found by asking what a script sees.
+
+### Fixed
+
+- `--vol=N` outside the container skipped every volume, printed nothing and
+  exited 0. With `--extract` that produced no file and no message, which reads
+  as success. It is now refused with the volume count;
+- any failure exited 0. A command that prints an error and returns success is
+  the shape that leaves a CI job green when the tool did nothing; failures now
+  exit 1.
+
+### Tests
+
+Three tests were strengthened after re-reading their own names:
+
+- "a file split into two runs" built only one run - it moved an extent's
+  logical offset and left the list a single entry. It now retags a second
+  extent record as the same inode, so two runs is what the body arranges, and it
+  compares the result against the source blocks rather than asserting lengths;
+- `permissions()` was masked with `0o7777` but every test inode had no
+  setuid/setgid/sticky bit, so `0o777` passed too. Those cases are built now;
+- `--vol` had no test and the range check was inside a function that writes to
+  stdout and exits, so it could not have one. The check is extracted and the
+  test asserts the message.
+
 ## 0.3.0
 
 File contents, and the tree sizes real volumes have.

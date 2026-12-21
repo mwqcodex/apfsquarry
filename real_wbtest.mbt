@@ -1134,35 +1134,39 @@ test "a directory has a mode and no bytes" {
 }
 
 ///|
-test "a file split into two runs is assembled in logical order, holes and all" {
+test "a file in two runs is assembled in logical order, with the hole as zeroes" {
   // No file macOS wrote here is fragmented: every extent starts at logical 0
-  // and covers whole blocks, so the code that places a run by its logical
-  // offset, and the code that leaves a gap as zeroes, have no input.
+  // and covers whole blocks, so neither the code that places a run by its
+  // logical offset nor the code that leaves a gap as zeroes has any input.
   //
-  // This rewrites inode 22's single extent into two, using the bytes that are
-  // already in the image:
+  // This arranges two runs out of bytes already in the image:
   //
-  //   logical 0     -> block 97, 4096 bytes   (the file's first block)
-  //   logical 8192  -> block 98, 4096 bytes   (its second block, moved)
+  //   logical 0     -> block 97, one block   (big.bin's first block)
+  //   logical 8192  -> block 98, one block   (its second block)
   //
-  // so bytes 4096..8192 of the result are a hole and must read as zeroes. The
-  // expected digest was computed from exactly that layout, not from the file
-  // on the volume.
+  // leaving 4096..8192 as a hole. Getting two runs needs a *second extent
+  // record*, and a tree has no spare slot, so inode 24's extent - which is
+  // just a `.fseventsd` bookkeeping file - is retagged as inode 22's. That is
+  // what a real fragmented file looks like to a reader: more than one extent
+  // record with the same object id.
   let source = match fixture("populated.raw") {
     Some(b) => b
-    None => return
+    None => {
+      println("skipping: populated.raw not present")
+      return
+    }
   }
   let mutable = editable(source)
-  // The extent record's value: `len_and_flags` then `paddr`. Both runs are one
-  // block, and the second is placed at block 98.
-  poke_u64(mutable, 563821, 4096UL)
-  poke_u64(mutable, 563829, 97UL)
-  // Moving the run's logical offset is what makes the hole. `j_file_extent_key_t`
-  // is the key word then the logical offset, so the second eight bytes of the
-  // key at byte 562123 are where 0 becomes 8192. `inode()` reads the extent
-  // back with that offset and `read_file` copies it to that place in the
-  // result, leaving 0..8192 untouched.
-  poke_u64(mutable, 562123, 8192UL)
+  // Run 1: big.bin's own extent, one block at 97.
+  poke_u64(mutable, 563821, 4096UL) // len_and_flags
+  poke_u64(mutable, 563829, 97UL) // paddr
+  // Run 2: steal inode 24's extent. Its key word carries the object id in the
+  // low 60 bits, so changing `0x...18` to `0x...16` makes it inode 22's, and
+  // its logical offset moves to 8192 so a hole is left before it.
+  poke_u64(mutable, 562263, 0x8000_0000_0000_0016UL)
+  poke_u64(mutable, 562271, 8192UL)
+  poke_u64(mutable, 563567, 4096UL) // len_and_flags
+  poke_u64(mutable, 563575, 98UL) // paddr
   refix_checksum_at(mutable, 137 * 4096, 4096)
   let img = mutable.unsafe_reinterpret_as_bytes()
   let c = read_container_at(img, 0L, 4096L) catch { _ => return }
@@ -1174,10 +1178,14 @@ test "a file split into two runs is assembled in logical order, holes and all" {
       return
     }
   }
-  assert_eq(ino.extents.length(), 1)
-  assert_eq(ino.extents[0].logical, 8192UL)
-  // The file's size is unchanged at 100000, so the result is still that long,
-  // and bytes 0..8192 are a hole.
+  // Two runs, in tree order, which is logical order.
+  assert_eq(ino.extents.length(), 2)
+  assert_eq(ino.extents[0].logical, 0UL)
+  assert_eq(ino.extents[0].block, 97L)
+  assert_eq(ino.extents[1].logical, 8192UL)
+  assert_eq(ino.extents[1].block, 98L)
+  // The size still comes from `DSTREAM` and is unchanged, so the result is
+  // 100000 bytes and not the 40 blocks the extents cover.
   assert_eq(ino.size, 100000L)
   let data = fs.read_file(22L) catch {
     e => {
@@ -1186,8 +1194,16 @@ test "a file split into two runs is assembled in logical order, holes and all" {
     }
   }
   assert_eq(data.length(), 100000)
+  // Run 1's bytes are block 97's, run 2's are block 98's, and the gap between
+  // them reads as zeroes rather than as whatever followed block 97.
+  let b97 = source[97 * 4096:98 * 4096].to_owned()
+  let b98 = source[98 * 4096:99 * 4096].to_owned()
+  assert_eq(data[0], b97[0])
+  assert_eq(data[1], b97[1])
+  assert_eq(data[8192], b98[0])
+  assert_eq(data[8193], b98[1])
   let mut all_zero = true
-  let mut i = 0
+  let mut i = 4096
   while i < 8192 {
     if data[i] != b'\x00' {
       all_zero = false
@@ -1195,9 +1211,6 @@ test "a file split into two runs is assembled in logical order, holes and all" {
     i = i + 1
   }
   assert_true(all_zero)
-  // The run itself landed at logical 8192, so its first bytes are the file's
-  // second block rather than its first.
-  assert_true(data[8192] != b'\x00')
 }
 
 ///|

@@ -626,3 +626,88 @@ test "an extent length keeps its low 56 bits and drops the flag byte" {
     0x00FF_FFFF_FFFF_FFFFUL,
   )
 }
+
+///|
+test "an inode's mode decides what kind it is" {
+  // `is_directory` tests the mode's type bits, not a directory record's
+  // four-bit kind. That matters for the root directory, which is reached by
+  // inode number with no record in hand - there is no entry naming it.
+  //
+  // The permission bits are `0o7777`, not `0o777`: setuid, setgid and sticky
+  // live in the same word, and an image with a setuid binary reads wrong under
+  // the narrower mask. No fixture here has one, so those cases are built.
+  //
+  // The two sources can disagree: a record's kind comes from
+  // `j_drec_val_t.flags`, the mode from `j_inode_val_t` +80. A reader that
+  // trusted the record for an inode it looked up would have nothing to trust.
+  let dir = Inode::{
+    id: 2L,
+    parent: 1L,
+    mode: 0o40755,
+    size: 0L,
+    name: "root",
+    extents: [],
+  }
+  assert_true(dir.is_directory())
+  assert_true(!dir.is_file())
+  assert_true(!dir.is_symlink())
+  assert_eq(dir.permissions(), 0o755)
+  // Setuid, setgid and sticky are part of the permission word: `0o7777` is the
+  // mask, not `0o777`. An image with a setuid binary reads wrong otherwise, and
+  // no fixture here has one, so this is the input that tells the masks apart.
+  let setuid = Inode::{
+    id: 50L,
+    parent: 2L,
+    mode: 0o104755,
+    size: 0L,
+    name: "suid",
+    extents: [],
+  }
+  assert_eq(setuid.permissions(), 0o4755)
+  assert_true(setuid.is_file())
+  let sticky = Inode::{
+    id: 51L,
+    parent: 2L,
+    mode: 0o041777,
+    size: 0L,
+    name: "tmp",
+    extents: [],
+  }
+  assert_eq(sticky.permissions(), 0o1777)
+  assert_true(sticky.is_directory())
+  let file = Inode::{
+    id: 22L,
+    parent: 2L,
+    mode: 0o100644,
+    size: 100000L,
+    name: "big.bin",
+    extents: [],
+  }
+  assert_true(file.is_file())
+  assert_true(!file.is_directory())
+  assert_eq(file.permissions(), 0o644)
+  let link = Inode::{
+    id: 23L,
+    parent: 2L,
+    mode: 0o120755,
+    size: 0L,
+    name: "link",
+    extents: [],
+  }
+  assert_true(link.is_symlink())
+  assert_true(!link.is_file())
+  assert_true(!link.is_directory())
+  // A FIFO: not a file, not a directory, not a link. `is_file` is the question
+  // a caller asks before reading bytes, and a device node must not pass it.
+  let fifo = Inode::{
+    id: 99L,
+    parent: 2L,
+    mode: 0o010644,
+    size: 0L,
+    name: "fifo",
+    extents: [],
+  }
+  assert_true(!fifo.is_file())
+  assert_true(!fifo.is_directory())
+  assert_true(!fifo.is_symlink())
+}

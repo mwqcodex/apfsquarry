@@ -73,6 +73,35 @@ fn parse_args(args : Array[String]) -> Options raise Error {
 }
 
 ///|
+/// Refuses a volume index the container does not have.
+///
+/// Extracted from `run` so a test can ask the question directly: `run` writes
+/// to stdout and exits the process on failure, which is not something a test
+/// can observe. A `--vol` the image does not have used to skip every volume and
+/// return unit, so the command exited 0 having done nothing - and with
+/// `--extract` produced no file and no message.
+fn check_volume(vol : Int32, have : Int32) -> Int32 raise Failure {
+  if vol < 0 || vol >= have {
+    raise Failure("no volume \{vol}: the container has \{have}")
+  }
+  vol
+}
+
+///|
+/// `check_volume` as an `Option`, so a test can ask whether it refused.
+fn try_check(vol : Int32, have : Int32) -> Int32? {
+  let v = check_volume(vol, have) catch { _ => return None }
+  Some(v)
+}
+
+///|
+/// The message `check_volume` refuses with, or `None` if it accepts.
+fn run_check(vol : Int32, have : Int32) -> String? {
+  let _ = check_volume(vol, have) catch { e => return Some(e.to_string()) }
+  None
+}
+
+///|
 /// `parse_inode`, as a `Result` so a test can ask whether it refused.
 fn try_parse_inode(text : String) -> Int64? {
   let v = parse_inode(text) catch { _ => return None }
@@ -142,6 +171,10 @@ fn run(
   println("  blocks:      \{container.block_count}")
   println("  next xid:    \{container.next_xid}")
   println("  volumes:     \{container.fs_oids.length()}")
+  // A `--vol` the image does not have would otherwise skip every volume and
+  // exit 0 having done nothing, which reads as success. With `--extract` that
+  // is a silently empty result.
+  let _ = check_volume(vol, container.fs_oids.length())
   let mut i = 0
   while i < container.fs_oids.length() {
     // `--cat` answers a question about one volume. Applying it to every volume
@@ -321,7 +354,13 @@ fn main {
     return
   }
   run(opts.path, opts.list, opts.cat, opts.cat_path, opts.vol) catch {
-    e => println("apfsquarry: \{e.to_string()}")
+    e => {
+      println("apfsquarry: \{e.to_string()}")
+      // Exit non-zero so a caller can tell a refused image from a read one.
+      // Printing a message and returning 0 is the shape that makes a CI job
+      // green when the tool did nothing.
+      @env.exit(1)
+    }
   }
 }
 
@@ -480,4 +519,40 @@ test "extract writes the file's exact bytes to disk" {
   @fs.remove_file(dest) catch {
     _ => ()
   }
+}
+
+///|
+test "--vol parses a volume index" {
+  let o = parse_args(["moon", "--vol=1", "img.dmg"]) catch {
+    _ => fail("should parse")
+  }
+  assert_eq(o.vol, 1)
+  // The default is volume 0, which is the only volume most images have.
+  let d = parse_args(["moon", "img.dmg"]) catch { _ => fail("should parse") }
+  assert_eq(d.vol, 0)
+}
+
+///|
+test "a volume index outside the container is refused" {
+  // `run` cannot be called from a test: it writes to stdout and calls
+  // `env.exit` on failure. The range check is extracted so the decision itself
+  // is testable, and the test asserts the message rather than just a boolean -
+  // "no volume 5: the container has 1" is what an operator reads.
+  let ok = try_check(0, 1)
+  match ok {
+    Some(v) => assert_eq(v, 0)
+    None => fail("volume 0 of 1 was refused")
+  }
+  let bad = run_check(5, 1)
+  match bad {
+    Some(msg) => {
+      assert_true(msg.contains("no volume 5"))
+      assert_true(msg.contains("has 1"))
+    }
+    None => fail("volume 5 of 1 was accepted")
+  }
+  // Index 1 of a one-volume container is out of range too, and it is the
+  // off-by-one a caller actually hits.
+  assert_true(run_check(1, 1) is Some(_))
+  assert_true(run_check(-1, 1) is Some(_))
 }
