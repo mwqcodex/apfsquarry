@@ -433,7 +433,14 @@ test "a truncated image is refused, not read short" {
   match outcome {
     Ok(_) =>
       fail("reading the last block of a truncated image should have failed")
-    Err(_) => ()
+    Err(e) =>
+      // The bound that catches this is the image length, not `block_count`, so
+      // the variant is `OutOfBounds` and not `BadValue`. Accepting any error
+      // would pass if the block number were merely wrong.
+      match e {
+        OutOfBounds(what~, ..) => assert_eq(what, "block")
+        _ => fail("expected OutOfBounds, got \{e.to_string()}")
+      }
   }
 }
 
@@ -1344,4 +1351,111 @@ test "a multi-level filesystem tree is walked through the volume object map" {
   }
   assert_true(saw_f000)
   assert_true(saw_f119)
+}
+
+///|
+test "a volume name that is not ASCII decodes to its characters" {
+  let source = match fixture("populated.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: populated.raw not present")
+      return
+    }
+  }
+  // `apfs_volname` is a 256-byte UTF-8 field at byte 704 of the volume
+  // superblock. Every volume macOS wrote for these fixtures is called "Pop",
+  // so the decoder's 2-byte and 3-byte paths had no input on the volume name
+  // at all - and the volume had a *different*, weaker decoder from the one
+  // file names used, which mapped each non-ASCII byte to U+FFFD. A volume
+  // called 备份卷 came back as nine replacement characters.
+  //
+  // Writing a 3-byte-per-character name over `Pop` reaches the path that was
+  // wrong. The reader is expected to return two characters for 备份.
+  let m = editable(source)
+  let name = [b'\xE5', b'\xA4', b'\x87', b'\xE4', b'\xBB', b'\xBD', b'\x00']
+  let mut i = 0
+  while i < 256 {
+    m[143 * 4096 + 704 + i] = b'\x00'
+    i = i + 1
+  }
+  i = 0
+  while i < name.length() {
+    m[143 * 4096 + 704 + i] = name[i]
+    i = i + 1
+  }
+  refix_checksum_at(m, 143 * 4096, 4096)
+  let img = m.unsafe_reinterpret_as_bytes()
+  let c = read_container_at(img, 0L, 4096L) catch {
+    e => {
+      fail("read_container_at: \{e.to_string()}")
+      return
+    }
+  }
+  let v = c.volume(0) catch {
+    e => {
+      fail("volume: \{e.to_string()}")
+      return
+    }
+  }
+  assert_eq(v.name, "备份")
+}
+
+///|
+test "a symlink whose target length overruns its record is refused" {
+  let source = match fixture("populated.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: populated.raw not present")
+      return
+    }
+  }
+  // The `com.apple.fs.symlink` xattr for inode 23 is `flags(2) len(2) "a.txt\0"`
+  // at byte 563492: `06 00 06 00 61 2e 74 78 74 00`. Its declared length is 6
+  // and the record holds 6 data bytes.
+  //
+  // Rewriting the length to 4000 makes the reader want bytes the record does
+  // not have. Slicing anyway would run into the next value in the tree's value
+  // area, which decodes as a string - so damage would come back as a plausible
+  // target rather than as an error.
+  let m = editable(source)
+  m[563494] = b'\xA0' // 0x0FA0 = 4000, little-endian
+  m[563495] = b'\x0F'
+  refix_checksum_at(m, 137 * 4096, 4096)
+  let img = m.unsafe_reinterpret_as_bytes()
+  let c = read_container_at(img, 0L, 4096L) catch { _ => return }
+  let v = c.volume(0) catch { _ => return }
+  let fs = v.file_system() catch { _ => return }
+  let outcome = try_fail(fn() -> Unit raise DecodeError {
+    let _ = fs.readlink(23L)
+  })
+  match outcome {
+    Ok(_) => fail("a 4000-byte target in a 6-byte record was accepted")
+    Err(e) => {
+      let msg = e.to_string()
+      assert_true(msg.contains("4000"))
+    }
+  }
+}
+
+///|
+test "a symlink whose target length fits still decodes" {
+  let source = match fixture("populated.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: populated.raw not present")
+      return
+    }
+  }
+  // The counterpart, so the refusal above is not a function that rejects every
+  // symlink: the unmodified record must give back the target.
+  let c = read_container_at(source, 0L, 4096L) catch { _ => return }
+  let v = c.volume(0) catch { _ => return }
+  let fs = v.file_system() catch { _ => return }
+  let target = fs.readlink(23L) catch {
+    e => {
+      fail("readlink: \{e.to_string()}")
+      return
+    }
+  }
+  assert_eq(target, "a.txt")
 }

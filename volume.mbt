@@ -179,22 +179,26 @@ fn read_u64_at(
 ///|
 /// Copies a byte array to a string, treating it as UTF-8.
 ///
-/// A volume name is UTF-8 on disk. Names are not validated here: a volume
-/// whose name is not valid UTF-8 is a damaged volume, and returning the bytes
-/// that are there is more useful to someone diagnosing it than refusing to
-/// name the volume at all.
+/// A volume name is UTF-8 on disk and is NUL-terminated within its fixed field.
+/// This stops at the first NUL - taking the whole field would report `"Pop"`
+/// followed by 253 NULs - and then decodes the rest the same way a file name is
+/// decoded, through the one UTF-8 decoder in `fs.mbt`.
+///
+/// The volume name and the file names used to be decoded by two different
+/// functions, and this one mapped every non-ASCII byte to a replacement
+/// character: a volume called 备份卷 reported nine U+FFFD while a file in it
+/// named the same way decoded correctly. Sharing the decoder is what keeps them
+/// from drifting apart again.
 pub fn bytes_to_string(bytes : ArrayView[Byte]) -> String {
-  let buf : StringBuilder = StringBuilder()
+  let mut end = 0
+  while end < bytes.length() && bytes[end] != b'\x00' {
+    end = end + 1
+  }
+  let buf : FixedArray[Byte] = FixedArray::make(end, b'\x00')
   let mut i = 0
-  while i < bytes.length() && bytes[i] != b'\x00' {
-    let b : Int32 = bytes[i].to_int()
-    if b > 0 && b < 0x80 {
-      buf.write_char(Int32::unsafe_to_char(b))
-    } else {
-      // Non-ASCII: keep the byte's value so the name is at least distinct.
-      buf.write_char(Int32::unsafe_to_char(0xFFFD))
-    }
+  while i < end {
+    buf[i] = bytes[i]
     i = i + 1
   }
-  buf.to_string()
+  string_of_bytes(buf.unsafe_reinterpret_as_bytes())
 }

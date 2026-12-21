@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.4.0
+
+A volume name bug, a listing that says something, and failures that fail.
+
+### Fixed
+
+- a volume name that is not ASCII decoded to replacement characters. The volume
+  had its own UTF-8 decoder while file names had a real one, so a volume called
+  备份卷 printed as nine U+FFFD while a file named the same way decoded
+  correctly. There is one decoder now; the two cannot drift apart again;
+- `--extract` printed a failure and exited 0. A caller scripting an extraction
+  reads the exit code, not the log, so a refused directory, a missing inode and
+  an unwritable path all looked like success.
+
+### Added
+
+- `--list --long`, which adds each entry's mode, size and extent count. The
+  modes match `ls -l` on a live volume, sticky bit included.
+
+### Tests
+
+85, up from 68. The ones that were added are mostly guards that no image could
+reach: an xfield count that runs past its record, a symlink target that claims
+more bytes than the record holds, a block number past `nx_block_count` when the
+image still has room, and a zero block outside the container that would
+otherwise parse as an empty node.
+
+Two more were weakened assertions that could not fail: `read_volume`'s error
+was checked for being non-empty rather than for naming the field, and the
+truncated-image test accepted any error rather than the one the length bound
+produces.
+
 ## 0.3.1
 
 Exit codes and a range check, found by asking what a script sees.

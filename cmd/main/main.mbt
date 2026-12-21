@@ -20,6 +20,10 @@ struct Options {
   /// extracting them.
   cat : Int64
   cat_path : String
+  /// Print each entry's mode, size and extent count alongside its name.
+  /// `--list` alone prints name, kind and inode, which is what a directory
+  /// record holds; `--long` adds the inode lookup.
+  long : Bool
   /// Which volume to read. Defaults to 0, the only volume in every image here.
   vol : Int32
 }
@@ -32,6 +36,7 @@ fn parse_args(args : Array[String]) -> Options raise Error {
   let mut list = false
   let mut cat : Int64 = -1L
   let mut cat_path = ""
+  let mut long = false
   let mut vol : Int32 = 0
   let mut i = 1
   while i < args.length() {
@@ -40,6 +45,8 @@ fn parse_args(args : Array[String]) -> Options raise Error {
       usage = true
     } else if a == "-l" || a == "--list" {
       list = true
+    } else if a == "--long" {
+      long = true
     } else if a.has_prefix("--extract=") {
       let spec = a[10:].to_owned()
       let mut colon = -1
@@ -69,7 +76,7 @@ fn parse_args(args : Array[String]) -> Options raise Error {
     }
     i = i + 1
   }
-  { path, usage, list, cat, cat_path, vol, }
+  { path, usage, list, cat, cat_path, long, vol, }
 }
 
 ///|
@@ -142,6 +149,7 @@ fn usage() -> Unit {
   println("")
   println("  -l, --list         list every directory entry in the volume")
   println("      --extract=N:P  write the bytes of inode N to file P")
+  println("      --long         with --list, also print mode, size and extents")
   println("      --vol=N        which volume to read, default 0")
   println("")
   println("Prints the container, its volumes, and for each volume the record")
@@ -155,6 +163,7 @@ fn run(
   list : Bool,
   cat : Int64,
   cat_path : String,
+  long : Bool,
   vol : Int32,
 ) -> Unit raise Error {
   let image = @fs.read_file_to_bytes(path) catch {
@@ -195,7 +204,7 @@ fn run(
         println("  case-insensitive: \{v.case_insensitive}")
         println("  fs tree oid: \{v.root_tree_oid}")
         if list {
-          print_tree(v)
+          print_tree(v, long)
         }
         if cat >= 0L {
           extract_inode(v, cat, cat_path)
@@ -214,7 +223,7 @@ fn run(
 /// `(parent inode, name)` pairs, and turning those into paths is a walk from
 /// the root that the caller can do. Printing the parent makes that possible
 /// and keeps the output honest about what the format actually holds.
-fn print_tree(v : @lib.Volume) -> Unit {
+fn print_tree(v : @lib.Volume, long : Bool) -> Unit {
   let fs = v.file_system() catch {
     e => {
       println("  entries: \{e.to_string()}")
@@ -238,8 +247,58 @@ fn print_tree(v : @lib.Volume) -> Unit {
       Symlink => "l"
       Other(_) => "?"
     }
-    println("    \{e.parent}/\{e.name}  \{kind}  inode \{e.file_id}")
+    if long {
+      // The inode is a second lookup beyond the directory record, and it can
+      // fail on its own - a record pointing at an inode that is not in the
+      // tree is exactly the sort of damage a listing exists to expose. One
+      // unreadable inode is reported in place rather than aborting the
+      // listing.
+      let ino = fs.inode(e.file_id) catch {
+        _ => {
+          println(
+            "    \{e.parent}/\{e.name}  \{kind}  inode \{e.file_id}  <unreadable>",
+          )
+          continue
+        }
+      }
+      println(
+        "    \{e.parent}/\{e.name}  \{kind}  \{octal(ino.mode, 6)}  \{ino.size}  \{ino.extents.length()} ext  inode \{e.file_id}",
+      )
+    } else {
+      println("    \{e.parent}/\{e.name}  \{kind}  inode \{e.file_id}")
+    }
   }
+}
+
+///|
+/// Formats a number in octal, zero-padded to `width`.
+///
+/// `mode` is only meaningful in octal - `0o100644` is a regular file with
+/// `rw-r--r--`, while `33188` says nothing to a reader. There is no format
+/// intrinsic here, so this is the loop that does it.
+fn octal(value : Int32, width : Int32) -> String {
+  if value == 0 {
+    return "0"
+  }
+  let digits = "01234567"
+  let out = StringBuilder()
+  let mut v = value
+  let buf : Array[Int32] = []
+  while v > 0 {
+    buf.push(v % 8)
+    v = v / 8
+  }
+  let mut pad = width - buf.length()
+  while pad > 0 {
+    out.write_char(Int32::unsafe_to_char('0'.to_int()))
+    pad = pad - 1
+  }
+  let mut i = buf.length() - 1
+  while i >= 0 {
+    out.write_char(Int32::unsafe_to_char(digits[buf[i]].to_int()))
+    i = i - 1
+  }
+  out.to_string()
 }
 
 ///|
@@ -254,44 +313,23 @@ fn print_tree(v : @lib.Volume) -> Unit {
 /// output is longer than the input and different from it. That is the bug this
 /// exists to avoid, and it is why `--extract` takes a path instead of writing
 /// to stdout.
-fn extract_inode(v : @lib.Volume, id : Int64, dest : String) -> Unit {
-  let fs = v.file_system() catch {
-    e => {
-      println("  extract: \{e.to_string()}")
-      return
-    }
-  }
-  let ino = fs.inode(id) catch {
-    e => {
-      println("  extract: \{e.to_string()}")
-      return
-    }
-  }
+fn extract_inode(
+  v : @lib.Volume,
+  id : Int64,
+  dest : String,
+) -> Unit raise Failure {
+  let fs = v.file_system() catch { e => raise Failure(e.to_string()) }
+  let ino = fs.inode(id) catch { e => raise Failure(e.to_string()) }
   if ino.is_symlink() {
-    let target = fs.readlink(id) catch {
-      e => {
-        println("  extract: \{e.to_string()}")
-        return
-      }
-    }
-    println("  extract: inode \{id} is a symlink to \{target}, not a file")
-    return
+    let target = fs.readlink(id) catch { e => raise Failure(e.to_string()) }
+    raise Failure("inode \{id} is a symlink to \{target}, not a file")
   }
   if !ino.is_file() {
-    println("  extract: inode \{id} is not a regular file (mode \{ino.mode})")
-    return
+    raise Failure("inode \{id} is not a regular file (mode \{ino.mode})")
   }
-  let data = fs.read_file(id) catch {
-    e => {
-      println("  extract: \{e.to_string()}")
-      return
-    }
-  }
+  let data = fs.read_file(id) catch { e => raise Failure(e.to_string()) }
   @fs.write_bytes_to_file(dest, data) catch {
-    _ => {
-      println("  extract: cannot write \{dest}")
-      return
-    }
+    _ => raise Failure("cannot write \{dest}")
   }
   println(
     "  extract: inode \{id} (\{ino.name}) -> \{dest} (\{data.length()} bytes)",
@@ -353,7 +391,7 @@ fn main {
     usage()
     return
   }
-  run(opts.path, opts.list, opts.cat, opts.cat_path, opts.vol) catch {
+  run(opts.path, opts.list, opts.cat, opts.cat_path, opts.long, opts.vol) catch {
     e => {
       println("apfsquarry: \{e.to_string()}")
       // Exit non-zero so a caller can tell a refused image from a read one.
@@ -411,7 +449,13 @@ test "read_volume reports a message for an index past the end" {
   }
   match read_volume(container, 99) {
     Ok(_) => fail("there is no hundredth volume")
-    Err(msg) => assert_true(msg.length() > 0)
+    Err(msg) => {
+      // A non-empty message is not enough: "cannot read" and "index out of
+      // range" are different problems and a caller reading the output needs to
+      // know which. The decoder names the field it refused on.
+      assert_true(msg.contains("volume index"))
+      assert_true(msg.contains("99"))
+    }
   }
 }
 
@@ -555,4 +599,148 @@ test "a volume index outside the container is refused" {
   // off-by-one a caller actually hits.
   assert_true(run_check(1, 1) is Some(_))
   assert_true(run_check(-1, 1) is Some(_))
+}
+
+///|
+/// Runs `extract_inode`, returning the failure message or `None` on success.
+fn try_extract(v : @lib.Volume, id : Int64, dest : String) -> String? {
+  let _ = extract_inode(v, id, dest) catch { e => return Some(e.to_string()) }
+  None
+}
+
+///|
+test "extract refuses what it cannot write, rather than printing and moving on" {
+  let image = @fs.read_file_to_bytes("internal/fixtures/populated.raw") catch {
+    _ => return
+  }
+  let container = match locate(image) {
+    Ok(c) => c
+    Err(_) => return
+  }
+  let v = match read_volume(container, 0) {
+    Ok(v) => v
+    Err(_) => return
+  }
+  // Every one of these used to print a message and return unit, so the command
+  // exited 0 after doing nothing. A caller scripting an extraction reads the
+  // exit code, not the log.
+  let dir = try_extract(v, 2L, "/tmp/apfsquarry-dir-test")
+  match dir {
+    Some(msg) => assert_true(msg.contains("not a regular file"))
+    None => fail("extracting a directory was accepted")
+  }
+  let link = try_extract(v, 23L, "/tmp/apfsquarry-link-test")
+  match link {
+    Some(msg) => {
+      assert_true(msg.contains("symlink"))
+      // The target is worth reporting: it says what to extract instead.
+      assert_true(msg.contains("a.txt"))
+    }
+    None => fail("extracting a symlink was accepted")
+  }
+  let missing = try_extract(v, 9999L, "/tmp/apfsquarry-missing-test")
+  match missing {
+    Some(msg) => assert_true(msg.contains("9999"))
+    None => fail("extracting a nonexistent inode was accepted")
+  }
+  let unwritable = try_extract(v, 20L, "/nonexistent-dir/x")
+  match unwritable {
+    Some(msg) => assert_true(msg.contains("cannot write"))
+    None => fail("writing to an unwritable path was accepted")
+  }
+  // And the success path still works, so the refusals above are not just a
+  // function that always fails.
+  let ok = try_extract(v, 20L, "/tmp/apfsquarry-ok-test")
+  match ok {
+    Some(msg) => fail("extracting a.txt failed: \{msg}")
+    None => ()
+  }
+  let back = @fs.read_file_to_bytes("/tmp/apfsquarry-ok-test") catch {
+    _ => {
+      fail("nothing was written")
+      return
+    }
+  }
+  assert_eq(back.length(), 6)
+  @fs.remove_file("/tmp/apfsquarry-ok-test") catch {
+    _ => ()
+  }
+}
+
+///|
+test "octal formats a mode the way ls does" {
+  // `0o40755` is `drwxr-xr-x` and `0o100644` is `-rw-r--r--`; the leading 0 in
+  // the printed form is what makes the string read as octal rather than
+  // decimal, which is why the width is six and not five.
+  assert_eq(octal(0o40755, 6), "040755")
+  assert_eq(octal(0o100644, 6), "100644")
+  assert_eq(octal(0o120755, 6), "120755")
+  // The sticky bit, which is the case a `0o777` mask would drop.
+  assert_eq(octal(0o041777, 6), "041777")
+  assert_eq(octal(0, 6), "0")
+  // A width narrower than the number does not truncate it.
+  assert_eq(octal(0o100644, 3), "100644")
+}
+
+///|
+test "--long is parsed and is independent of --list" {
+  let a = parse_args(["moon", "--long", "img.dmg"]) catch {
+    _ => fail("should parse")
+  }
+  assert_eq(a.long, true)
+  // `--long` alone is not a listing: `print_tree` is only called for `--list`,
+  // so this flag qualifies a listing rather than replacing it.
+  assert_eq(a.list, false)
+  let both = parse_args(["moon", "-l", "--long", "img.dmg"]) catch {
+    _ => fail("should parse")
+  }
+  assert_eq(both.list, true)
+  assert_eq(both.long, true)
+  let neither = parse_args(["moon", "img.dmg"]) catch {
+    _ => fail("should parse")
+  }
+  assert_eq(neither.long, false)
+}
+
+///|
+test "a long listing reads each entry's inode" {
+  let image = @fs.read_file_to_bytes("internal/fixtures/populated.raw") catch {
+    _ => return
+  }
+  let container = match locate(image) {
+    Ok(c) => c
+    Err(_) => return
+  }
+  let v = match read_volume(container, 0) {
+    Ok(v) => v
+    Err(_) => return
+  }
+  let fs = v.file_system() catch { _ => return }
+  let entries = fs.entries() catch { _ => return }
+  // What `--long` does per entry: look up the inode and report its mode and
+  // size. Every entry must resolve, because a record pointing at a missing
+  // inode is damage and this is the pass that would show it.
+  let mut checked = 0
+  for e in entries {
+    let ino = fs.inode(e.file_id) catch {
+      err => {
+        fail("inode \{e.file_id} for \{e.name}: \{err.to_string()}")
+        continue
+      }
+    }
+    assert_eq(ino.id, e.file_id)
+    // The kind in the directory record and the mode's type bits are two
+    // independent statements about the same thing, and they have to agree.
+    let kind_agrees = match e.kind {
+      File => ino.is_file()
+      Directory => ino.is_directory()
+      Symlink => ino.is_symlink()
+      Other(_) => true
+    }
+    if !kind_agrees {
+      fail("\{e.name}: record says one kind, mode says another")
+    }
+    checked = checked + 1
+  }
+  assert_eq(checked, 12)
 }

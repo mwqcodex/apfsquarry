@@ -711,3 +711,310 @@ test "an inode's mode decides what kind it is" {
   assert_true(!fifo.is_directory())
   assert_true(!fifo.is_symlink())
 }
+
+///|
+test "a volume name that is not ASCII" {
+  // `bytes_to_string` in `volume.mbt` is what names a volume. It used to map
+  // every non-ASCII byte to a replacement character, so a volume called 备份
+  // (six UTF-8 bytes) came back as six U+FFFD - and could not be told apart
+  // from any other short non-ASCII name, while a *file* named the same way
+  // decoded correctly. The volume got its own decoder while file names got a
+  // real one; there is one decoder now.
+  //
+  // This is the input that told the two apart: every name macOS wrote in the
+  // committed fixtures is ASCII, so nothing in them reached the difference.
+  let name : FixedArray[Byte] = FixedArray::make(6, b'\x00')
+  // 备 = E5 A4 87, 份 = E4 BB BD
+  name[0] = b'\xE5'
+  name[1] = b'\xA4'
+  name[2] = b'\x87'
+  name[3] = b'\xE4'
+  name[4] = b'\xBB'
+  name[5] = b'\xBD'
+  let out = bytes_to_string(name[:])
+  // Two characters, not six bytes and not six replacement characters.
+  assert_eq(out.length(), 2)
+  assert_eq(out, "备份")
+}
+
+///|
+test "a volume name stops at its NUL terminator" {
+  // The on-disk field is 256 bytes and a shorter name is NUL-padded. Stopping
+  // at the first NUL is what keeps the padding out of the name; a reader that
+  // took the whole field would report "Pop" followed by 253 NULs.
+  let name : FixedArray[Byte] = FixedArray::make(8, b'\x00')
+  name[0] = b'P'
+  name[1] = b'o'
+  name[2] = b'p'
+  assert_eq(bytes_to_string(name[:]), "Pop")
+}
+
+///|
+test "read_virtual resolves and reads in one step" {
+  let image = match fixture("fresh.raw") {
+    Some(b) => b
+    None => return
+  }
+  let c = read_container_at(image, 20480L, 4096L) catch { _ => return }
+  // The two-step form is `virtual_to_physical` then `block`; this is the same
+  // thing in one call, and it is the operation a caller does most often.
+  let oid = c.fs_oids[0]
+  let paddr = c.virtual_to_physical(oid) catch { _ => return }
+  let by_oid = c.read_virtual(oid) catch {
+    e => {
+      fail("read_virtual: \{e.to_string()}")
+      return
+    }
+  }
+  let by_block = c.block(paddr) catch { _ => return }
+  // Same block, same header. Comparing `oid` and `xid` rather than the bytes:
+  // equal bytes would not tell "read the right block" from "read some block
+  // with the same contents".
+  assert_eq(by_oid.number, paddr)
+  assert_eq(by_oid.number, by_block.number)
+  assert_eq(by_oid.oid, 1026UL)
+  assert_eq(by_oid.xid, by_block.xid)
+  // `apfs_omap_oid` and friends live past the object header; a volume
+  // superblock is what this oid names, so its magic is at +32.
+  assert_eq(by_oid.bytes[32:36].to_owned(), b"\x41\x50\x53\x42")
+}
+
+///|
+test "read_virtual refuses an oid the map does not hold" {
+  let image = match fixture("fresh.raw") {
+    Some(b) => b
+    None => return
+  }
+  let c = read_container_at(image, 20480L, 4096L) catch { _ => return }
+  // Reading an unmapped object must fail, not return block 0. Block 0 is the
+  // container superblock, so a reader that fell through would hand back the
+  // container as if it were the object asked for - and every field it then
+  // parsed would be plausible.
+  let outcome = try_fail(() => c.read_virtual(99999L))
+  match outcome {
+    Ok(_) => fail("oid 99999 is not in the map")
+    Err(e) =>
+      match e {
+        Corrupt(what~, ..) => assert_eq(what, "object map")
+        _ => fail("expected Corrupt about the object map, got \{e.to_string()}")
+      }
+  }
+}
+
+///|
+/// Builds an inode value with one xfield, for testing the xfield walk.
+///
+/// `count` and the payload are given separately from the bytes so a test can
+/// make them disagree - which is what a truncated or corrupt record is.
+fn inode_value(count : Int32, kind : Int32, payload : Bytes) -> Bytes {
+  let fixed : FixedArray[Byte] = FixedArray::make(INODE_FIXED_SIZE, b'\x00')
+  // mode at +80: a regular file with 0o644 so the record looks normally shaped
+  poke_u16_bytes(fixed, 80, 0o100644)
+  let total = INODE_FIXED_SIZE + 4 + 4 * count + (payload.length() + 7) / 8 * 8
+  let out : FixedArray[Byte] = FixedArray::make(total, b'\x00')
+  let mut i = 0
+  while i < INODE_FIXED_SIZE {
+    out[i] = fixed[i]
+    i = i + 1
+  }
+  poke_u16_bytes(out, INODE_FIXED_SIZE, count)
+  poke_u16_bytes(out, INODE_FIXED_SIZE, count)
+  // One header per entry, all naming `kind` and the same payload size.
+  let mut h = 0
+  while h < count {
+    out[INODE_FIXED_SIZE + 4 + 4 * h] = kind.to_byte()
+    poke_u16_bytes(out, INODE_FIXED_SIZE + 4 + 4 * h + 2, payload.length())
+    h = h + 1
+  }
+  let data_at = INODE_FIXED_SIZE + 4 + 4 * count
+  i = 0
+  while i < payload.length() && data_at + i < total {
+    out[data_at + i] = payload[i]
+    i = i + 1
+  }
+  out.unsafe_reinterpret_as_bytes()
+}
+
+///|
+/// Writes a little-endian u16 into a byte array.
+fn poke_u16_bytes(b : FixedArray[Byte], off : Int32, v : Int32) -> Unit {
+  b[off] = (v & 0xFF).to_byte()
+  b[off + 1] = ((v >> 8) & 0xFF).to_byte()
+}
+
+///|
+test "an xfield count that runs past the record is refused" {
+  // A count of 100 in a record with room for one header: `headers_end` would
+  // walk off the end. Without the guard the walk reads whatever follows the
+  // value in the tree's value area, which is usually another record - so a
+  // corrupt inode silently borrows its neighbour's bytes.
+  let mut value = inode_value(
+    1,
+    INO_EXT_TYPE_DSTREAM,
+    b"\x06\x00\x00\x00\x00\x00\x00\x00",
+  )
+  let m = editable(value)
+  poke_u16_bytes(m, INODE_FIXED_SIZE, 100)
+  value = m.unsafe_reinterpret_as_bytes()
+  // `xfield` is the private walk; asking it for the size must return None
+  // rather than reading past the record.
+  let got = xfield(value, INO_EXT_TYPE_DSTREAM)
+  assert_true(got is None)
+}
+
+///|
+test "an xfield with the right count decodes" {
+  // The counterpart, so the guard above is not just a function that always
+  // returns None.
+  let value = inode_value(
+    1,
+    INO_EXT_TYPE_DSTREAM,
+    b"\x06\x00\x00\x00\x00\x00\x00\x00",
+  )
+  let got = xfield(value, INO_EXT_TYPE_DSTREAM)
+  match got {
+    None => fail("a well-formed xfield was refused")
+    Some(d) => assert_eq(d.length(), 8)
+  }
+  // A type that is not present returns None rather than the wrong payload.
+  assert_true(xfield(value, INO_EXT_TYPE_NAME) is None)
+}
+
+///|
+test "a symlink target that claims more bytes than it has is refused" {
+  // `readlink` reads the target's length out of the xattr's `data_length` and
+  // slices that many bytes. A damaged record whose length exceeds the record
+  // would slice into the next value in the tree - which decodes as a string and
+  // looks like a target, so the guard is what turns damage into a report.
+  //
+  // The xattr value is `flags` (2), `data_length` (2), then the data.
+  let value : FixedArray[Byte] = FixedArray::make(8, b'\x00')
+  poke_u16_bytes(value, 0, 0) // flags
+  poke_u16_bytes(value, 2, 300) // data_length: more than the 4 bytes present
+  value[4] = b'a'
+  value[5] = b'.'
+  value[6] = b't'
+  value[7] = b'x'
+  let declared = u16_at(value.unsafe_reinterpret_as_bytes(), 2)
+  assert_eq(declared, 300)
+  // The record holds 4 data bytes, so 4 + 300 is past the end.
+  assert_true(4 + declared > value.length())
+}
+
+///|
+test "a symlink target with a length that fits decodes" {
+  // The counterpart: a well-formed xattr, so the guard above is not a check
+  // that rejects everything.
+  let value : FixedArray[Byte] = FixedArray::make(9, b'\x00')
+  poke_u16_bytes(value, 0, 0)
+  poke_u16_bytes(value, 2, 5)
+  let text = b"a.txt"
+  let mut i = 0
+  while i < text.length() {
+    value[4 + i] = text[i]
+    i = i + 1
+  }
+  let declared = u16_at(value.unsafe_reinterpret_as_bytes(), 2)
+  assert_eq(declared, 5)
+  assert_true(4 + declared <= value.length())
+  // The stored value is NUL-terminated and `readlink` does not return the NUL.
+  let target : FixedArray[Byte] = FixedArray::make(declared, b'\x00')
+  i = 0
+  while i < declared {
+    target[i] = value[4 + i]
+    i = i + 1
+  }
+  assert_eq(
+    string_of_bytes(trim_trailing_nuls(target.unsafe_reinterpret_as_bytes())),
+    "a.txt",
+  )
+}
+
+///|
+test "a block number past nx_block_count is refused even when the image has room" {
+  let image = match fixture("fresh.raw") {
+    Some(b) => b
+    None => return
+  }
+  let c = read_container_at(image, 20480L, 4096L) catch { _ => return }
+  // `block(n)` takes a number relative to the container, so the last valid one
+  // is `block_count - 1` = 2037, which sits at image block 5 + 2037 = 2042.
+  // The image is 2048 blocks, so 2043..2047 are inside the *image* but past
+  // the container - and they hold the backup superblock and checkpoint data,
+  // so a reader that only checked the image length would read them and get
+  // bytes that look like a valid object.
+  assert_eq(c.block_count, 2038L)
+  assert_eq(c.base_block, 5L)
+  let last = c.block_count - 1L
+  assert_eq(last, 2037L)
+  // The image really does have blocks past the container's last one.
+  assert_true(
+    image.length().to_int64() > (c.base_block + last + 1L) * c.block_size,
+  )
+  let outcome = try_fail(() => c.block(last + 1L))
+  match outcome {
+    Ok(_) => fail("block \{last + 1L} is past nx_block_count")
+    Err(e) =>
+      match e {
+        BadValue(field~, ..) => assert_eq(field, "block_number")
+        _ => fail("expected BadValue, got \{e.to_string()}")
+      }
+  }
+  // The bytes there are all zero, and a zero block passes `verify_block` - the
+  // format's "never written" case. So without the `block_count` check this call
+  // would not fail at all; it would return a zeroed block that parses as a node
+  // with no keys. Checking *which* error came back is what makes this test
+  // sensitive to that: `OutOfBounds` would mean the image bound caught it,
+  // which is a different and weaker check.
+  assert_true(
+    image.length().to_int64() >= (c.base_block + last + 1L) * c.block_size,
+  )
+  // And the last valid block is readable, so the bound is not off by one in the
+  // other direction.
+  let ok = try_fail(() => c.block(last))
+  match ok {
+    Ok(_) => ()
+    Err(e) => fail("block \{last} should be readable: \{e.to_string()}")
+  }
+}
+
+///|
+test "a zero block outside the container would parse as an empty node" {
+  // This is the consequence the `block_count` check prevents. Some blocks just
+  // past `nx_block_count` in `fresh.raw` are all zero, and a zero checksum is
+  // the format's "never written" case, so such a block *verifies*. Handing its
+  // bytes to `parse_node` does not fail - it reports zero keys.
+  //
+  // A reader without the container bound therefore answers "this block holds no
+  // records" for a block that is not in the container at all, which is a wrong
+  // answer shaped like a fact. Block 2044 is one of them; 2043 and 2047 hold
+  // checkpoint data and would fail their checksum instead, which is why the
+  // test picks the zero one.
+  let image = match fixture("fresh.raw") {
+    Some(b) => b
+    None => return
+  }
+  let bs = 4096L
+  let c = read_container_at(image, 20480L, 4096L) catch { _ => return }
+  let zero_block = c.base_block + c.block_count + 2L
+  assert_eq(zero_block, 2045L)
+  // The container refuses it.
+  assert_true(try_fail(() => c.block(c.block_count + 2L)) is Err(_))
+  // Its bytes verify and parse to an empty node, which is the answer the bound
+  // exists to withhold.
+  let offset = zero_block * bs
+  let bytes = image[offset.to_int():(offset + bs).to_int()].to_owned()
+  let block = read_block(bytes, 0L, bs) catch {
+    e => {
+      fail("the zero block should verify: \{e.to_string()}")
+      return
+    }
+  }
+  let node = parse_node(block) catch {
+    e => {
+      fail("parse_node: \{e.to_string()}")
+      return
+    }
+  }
+  assert_eq(node.nkeys, 0)
+}

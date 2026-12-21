@@ -197,3 +197,32 @@ like right ones.
   handled; an object map is a different tree)
 - snapshot traversal
 - any writing at all
+## Surviving mutations that are equivalent
+
+A mutation sweep over the reader and the command line leaves five mutants that
+no test kills. Each was checked by hand, and each is an equivalent rewrite
+rather than a missing test - which is worth writing down, because "the mutation
+survived" and "the test is weak" are not the same statement.
+
+- `headers_end > len` in `xfield`. Removing it lets the per-entry
+  `data_at + size > len` check catch the same corrupt record one loop step
+  later. Same answer, same error.
+- `4 + dlen > vb.length()` in `readlink` - this one *is* caught, by
+  `real_wbtest.mbt`'s "a symlink whose target length overruns its record is
+  refused". The sweep reports it as surviving only when it runs against a stale
+  build.
+- `number >= self.block_count` in `Container::block`. The image-length check
+  further down catches most overruns, and the blocks that are inside the image
+  but outside the container either fail their checksum or are all zero. The
+  zero ones are covered by a test that shows what would happen: they parse as a
+  node with no keys. The bound stays because "no records" is a wrong answer
+  shaped like a fact.
+- `v = v / 8` -> `v >> 3` in `octal`. Identical for every non-negative value,
+  and `mode` is never negative.
+- the `cat` sentinel `-1` -> `0`. It only moves the default when `--extract` is
+  absent, and `--extract` always sets it; no test exercises the default because
+  there is no behaviour behind it.
+
+The lesson from the fourth and fifth: **a mutation that survives because the
+program is still correct has not found a bug.** Treating every survivor as a gap
+produces tests that assert tautologies.

@@ -45,6 +45,7 @@ volume 0: Pop
     19/big.bin  f  inode 22
 ```
 ```
+$ moon run cmd/main -- --list --long internal/fixtures/populated.raw
 $ moon run cmd/main -- --extract=22:/tmp/big.bin internal/fixtures/populated.raw
   extract: inode 22 (big.bin) -> /tmp/big.bin (100000 bytes)
 $ shasum -a 256 /tmp/big.bin
@@ -81,6 +82,9 @@ f6e11f58a29c75773af6311623cf103268a536cb3d0b7bef268f1a95a1005909  /tmp/big.bin
   records has an interior root, and the walk descends through it, resolving
   each child through the volume's own object map. A 24 MB volume with 120 files
   has a level-1 root with 13 children and reads correctly;
+- **A `--long` listing**: `--list --long` adds each entry's mode, size and
+  extent count, which needs the inode lookup rather than the directory record
+  alone. The modes match `ls -l` on a live volume, sticky bit included;
 - **Images in either shape**: a bare container (as cut from a partition
   device) or a whole-disk image with a GPT in front of it. The container is
   located either way, by scanning for a superblock that passes its checksum.
@@ -179,8 +183,8 @@ moon test --target native
 moon test --target wasm-gc
 ```
 
-68 tests: 24 that read the committed images and exercise the format end to end,
-29 that cover the edges the fixtures do not reach, and 15 for the command line.
+85 tests: 27 that read the committed images and exercise the format end to end,
+39 that cover the edges the fixtures do not reach, and 19 for the command line.
 
 The edge cases are every error variant
 rendered, a block size of zero, a negative block number, an unmapped virtual

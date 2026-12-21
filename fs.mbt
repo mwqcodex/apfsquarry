@@ -377,9 +377,15 @@ fn u16_le(b : Bytes, off : Int32) -> Int32 {
 ///|
 /// Decodes bytes as UTF-8 for a name.
 ///
-/// Names on disk are UTF-8. A name that is not is a damaged volume, and
-/// returning the bytes that are there is more use to someone diagnosing it
-/// than refusing to name the file at all.
+/// Names on disk are UTF-8, and both the volume's name and every file's name
+/// come through here. They used to have separate decoders, and the volume one
+/// mapped every non-ASCII byte to U+FFFD - so a volume called 备份 printed as
+/// nine replacement characters while a file called 备份 decoded correctly. One
+/// decoder is the only way those stay in agreement.
+///
+/// A name that is not valid UTF-8 is a damaged volume, and returning a
+/// replacement character in its place is more use to someone diagnosing it than
+/// refusing to name the file at all.
 fn string_of_bytes(bytes : Bytes) -> String {
   let out = StringBuilder()
   let mut i = 0
