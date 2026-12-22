@@ -1272,6 +1272,12 @@ test "a child oid that points back at an ancestor is refused, not followed" {
     Err(e) => {
       let msg = e.to_string()
       assert_true(msg.contains("ancestor"))
+      // The refusal has to come at the depth limit, not after however many
+      // levels the image chooses to stack. The message names the depth it
+      // stopped at, and `MAX_TREE_DEPTH` is 16: a test that only checked for
+      // "ancestor" stayed green with the limit raised to 1000, because the
+      // sentence reads the same at any depth.
+      assert_true(msg.contains("descended 17 levels"))
     }
   }
 }

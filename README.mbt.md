@@ -216,8 +216,8 @@ moon test --target native
 moon test --target wasm-gc
 ```
 
-85 tests: 27 that read the committed images and exercise the format end to end,
-39 that cover the edges the fixtures do not reach, and 19 for the command line.
+86 tests: 27 that read the committed images and exercise the format end to end,
+40 that cover the edges the fixtures do not reach, and 19 for the command line.
 
 The edge cases are every error variant
 rendered, a block size of zero, a negative block number, an unmapped virtual

@@ -1,6 +1,6 @@
 name = "mwqcodex/apfsquarry"
 
-version = "0.4.1"
+version = "0.4.2"
 
 readme = "README.mbt.md"
 

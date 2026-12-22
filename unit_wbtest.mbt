@@ -572,14 +572,16 @@ test "a directory record with too few bytes is skipped" {
 ///|
 test "a name longer than the mask's low bits still decodes whole" {
   // `name_len_and_hash` splits into a 10-bit length and a 22-bit hash, so the
-  // mask has to be ten bits wide. A five-bit mask - `0x1F` - is right for
-  // every name under 32 bytes and silently truncates the rest, which no
-  // fixture would show: the longest name macOS wrote here is 18 bytes.
+  // mask has to be ten bits wide. A narrower mask is right for every name
+  // shorter than its range and silently truncates the rest, which no fixture
+  // would show: the longest name macOS wrote here is 18 bytes.
   //
-  // 40 bytes is longer than any name the fixtures hold and well inside the
-  // format's 255-byte limit, so this is the input that tells the two masks
-  // apart.
-  let long_name = "a-long-name-that-exceeds-thirty-two-bytes-exactly"
+  // A 49-byte name only tells a 5-bit mask (`0x1F`, 31 max) from the real
+  // one; a 6-bit mask (`0x3F`, 63 max) still decodes it whole. The format
+  // allows 255 bytes, so a 200-byte name is a legal input that tells 0x3F and
+  // 0x7F from 0x3FF. An 8-bit mask (`0xFF`, 255 max) is equivalent for every
+  // name the format allows and is deliberately not chased.
+  let long_name = "a".repeat(200)
   let name_bytes : FixedArray[Byte] = FixedArray::make(
     long_name.length() + 1,
     b'\x00',
@@ -597,7 +599,7 @@ test "a name longer than the mask's low bits still decodes whole" {
   let val = drec_val(20UL, 0UL, 8)
   let decoded = parse_drec(key, val)
   match decoded {
-    None => fail("a 52-byte name is a legal name")
+    None => fail("a 200-byte name is a legal name")
     Some(e) => assert_eq(e.name, long_name)
   }
 }
@@ -1017,4 +1019,40 @@ test "a zero block outside the container would parse as an empty node" {
     }
   }
   assert_eq(node.nkeys, 0)
+}
+
+///|
+test "raw_block refuses a block number past nx_block_count too" {
+  // `raw_block` is the entry for file data blocks, which are not objects and
+  // carry no checksum. It has its own copy of the container bound, and no test
+  // reached it: `--extract` only ever reads blocks an extent actually names,
+  // and those are in range. A mutation sweep left that copy alive.
+  //
+  // Removing it would not fail loudly. The block just past the container in
+  // this image is all zero, so `raw_block` would return 4096 zero bytes and a
+  // caller would take them for the file's contents - a wrong answer that looks
+  // like data rather than like an error.
+  let image = match fixture("fresh.raw") {
+    Some(b) => b
+    None => return
+  }
+  let c = read_container_at(image, 20480L, 4096L) catch { _ => return }
+  let outcome = try_fail(() => c.raw_block(c.block_count))
+  match outcome {
+    Ok(_) => fail("raw_block accepted block \{c.block_count}, past the end")
+    Err(e) =>
+      match e {
+        BadValue(field~, ..) => assert_eq(field, "block_number")
+        _ => fail("expected BadValue, got \{e.to_string()}")
+      }
+  }
+  // The last valid block is readable, so the bound is not one too tight.
+  let ok = try_fail(() => c.raw_block(c.block_count - 1L))
+  match ok {
+    Ok(_) => ()
+    Err(e) =>
+      fail(
+        "raw_block should read block \{c.block_count - 1L}: \{e.to_string()}",
+      )
+  }
 }

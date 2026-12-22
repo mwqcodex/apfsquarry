@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.4.2
+
+Three guards a mutation sweep had been leaving alive, and a correction to what
+the sweep was said to have found.
+
+### Tests
+
+86, up from 85. Re-running the sweep line by line instead of by substring
+turned up three guards whose tests could not fail:
+
+- the `block_count` bound in `Container::raw_block` had no test at all. The
+  same bound in `Container::block` is covered by three tests, and a sweep that
+  edited by substring had been reporting the wrong one of the two as a
+  survivor. `raw_block` now gets its own test;
+- the tree-depth limit could be raised from 16 to 1000 without a test noticing,
+  because the cycle test only asserted the message contained "ancestor". It
+  now asserts the depth in the message;
+- the name-length mask: the longest test name was 49 bytes, so a six-bit mask
+  (63 max) decoded it whole. The test now uses a 200-byte name. An eight-bit
+  mask is equivalent for every name the format allows.
+
+### Docs
+
+AGENTS.md's mutation section is rewritten from the results of this sweep. Two
+of its five entries were wrong: `4 + dlen` is killed when the guard is deleted
+(it is only nudging the comparison by one that survives), and `block_count` in
+`block` is killed - the survivor is in `raw_block`.
+
 ## 0.4.1
 
 A badge that reflects the code again, and a README a reviewer can verify.
