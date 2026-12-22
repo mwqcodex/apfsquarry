@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.1
+
+A badge that reflects the code again, and a README a reviewer can verify.
+
+### Fixed
+
+- the CI badge went red whenever GitHub cancelled a queued macOS runner, even
+  though every step that ran had passed. `continue-on-error` covers a failed
+  job, not a cancelled one, and a downstream gate job does not help either: the
+  run-level conclusion is computed from every job, so a cancelled macOS job
+  still makes the whole run `failure`. macOS now runs only on
+  `workflow_dispatch`; a push run is decided by the required Linux job.
+
+### Docs
+
+- README has a CI badge and a MoonCakes link again, so the state of the
+  repository is visible from the first line;
+- the `--list --long` example in the README showed the command with no output
+  beneath it, which reads as if the command printed nothing. It now carries the
+  real output, pasted from a run and diffed against one.
+
 ## 0.4.0
 
 A volume name bug, a listing that says something, and failures that fail.

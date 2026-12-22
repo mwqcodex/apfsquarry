@@ -59,11 +59,17 @@ jobs:
   # macOS runners are queued on a separate, smaller pool. A job there can sit
   # for fifteen minutes and then be *cancelled* by GitHub - a capacity problem
   # that says nothing about the code - and `continue-on-error` does not cover a
-  # cancellation, only a failure. So this job is allowed to fail (the `gate` job
-  # below does not look at it) and has a timeout, which turns a hang into a
-  # failure quickly rather than late.
+  # cancellation, only a failure. Nor does a downstream `gate` job: the
+  # run-level conclusion is computed from every job, so a cancelled macOS job
+  # still turned the whole run into `failure` (run 50803528124 had ubuntu green
+  # and macos cancelled). That reddened the badge over a run whose steps had all
+  # passed.
+  #
+  # So macOS runs only when dispatched by hand (`workflow_dispatch`). It is
+  # still there, on demand; it just no longer decides the badge.
   macos:
     name: test (macos)
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     timeout-minutes: 20
     continue-on-error: true
@@ -95,11 +101,9 @@ jobs:
           moon run cmd/main -- internal/fixtures/fresh.raw
           moon run cmd/main -- internal/fixtures/populated.raw
 
-  # The status the badge shows. It depends on the Linux job, which is required,
-  # and reports the macOS job without being failed by it. Without this the run
-  # goes red whenever GitHub cancels a queued macOS runner, which is a fact
-  # about GitHub's queue rather than about this repository - and a badge that
-  # goes red for that reason stops being read.
+  # The status the badge shows. It reports both platform jobs and fails only
+  # when the required Linux job did. On a push macOS is skipped rather than
+  # cancelled, which does not affect the run's conclusion.
   gate:
     name: required checks
     needs: [linux, macos]

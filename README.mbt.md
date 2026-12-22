@@ -1,5 +1,8 @@
 # apfsquarry
 
+[![CI](https://github.com/mwqcodex/apfsquarry/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/mwqcodex/apfsquarry/actions/workflows/ci.yml)
+[![mooncakes.io](https://img.shields.io/badge/mooncakes.io-mwqcodex%2Fapfsquarry-blue)](https://mooncakes.io/docs/mwqcodex/apfsquarry)
+
 Reads Apple File System (APFS) disk images in pure MoonBit: containers,
 checkpoints, volumes, both object maps, B-trees, every name in the directory
 tree, and the bytes behind every file. No macOS, no `mount`, no Apple
@@ -46,6 +49,36 @@ volume 0: Pop
 ```
 ```
 $ moon run cmd/main -- --list --long internal/fixtures/populated.raw
+internal/fixtures/populated.raw: 16736256 bytes
+container at byte 0
+  block size:  4096
+  blocks:      4086
+  next xid:    7
+  volumes:     1
+
+volume 0: Pop
+  oid:         1026
+  files:       26
+  directories: 6
+  encrypted:   false
+  case-insensitive: true
+  fs tree oid: 1028
+  fs tree: oid 1028 at block 137
+  entries: 12
+    1/private-dir  d  040644  0  0 ext  inode 3
+    1/root  d  040755  0  0 ext  inode 2
+    2/sub  d  040755  0  0 ext  inode 18
+    2/link  l  120755  0  0 ext  inode 23
+    2/a.txt  f  100644  6  1 ext  inode 20
+    2/.fseventsd  d  040700  0  0 ext  inode 16
+    16/fseventsd-uuid  f  100600  36  1 ext  inode 17
+    16/0000000007107c6e  f  100600  130  1 ext  inode 24
+    16/0000000007107c6f  f  100600  71  1 ext  inode 25
+    18/deep  d  040755  0  0 ext  inode 19
+    18/b.txt  f  100644  5  1 ext  inode 21
+    19/big.bin  f  100644  100000  1 ext  inode 22
+```
+```
 $ moon run cmd/main -- --extract=22:/tmp/big.bin internal/fixtures/populated.raw
   extract: inode 22 (big.bin) -> /tmp/big.bin (100000 bytes)
 $ shasum -a 256 /tmp/big.bin
