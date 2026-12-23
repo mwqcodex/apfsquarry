@@ -212,6 +212,11 @@ hand and each an *equivalent* rewrite rather than a missing test:
   `--extract` is absent, and `--extract` always sets it; no test exercises the
   default because there is no behaviour behind it.
 
+The CLI's failure paths are also covered as of 0.4.3: the exit code is the
+thing a script reads, so three places that printed an error and returned 0 -
+a volume whose tree will not read, a truncated image, an unknown option - now
+have tests that fail when the fix is reverted. See CHANGELOG 0.4.3.
+
 Two previously listed items were wrong and are fixed:
 
 - `number >= self.block_count` in **`Container::block`** is *not* a survivor -

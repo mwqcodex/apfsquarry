@@ -45,6 +45,11 @@ jobs:
         # reason, but the test suite is what proves it.
         run: moon test --target wasm-gc
 
+      - name: Test (js)
+        # The third backend the application claims. It runs here so the claim
+        # is a tested one rather than a local observation.
+        run: moon test --target js
+
       - name: Build CLI
         run: moon build cmd/main
 

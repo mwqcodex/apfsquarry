@@ -184,15 +184,23 @@ fn run(
   // exit 0 having done nothing, which reads as success. With `--extract` that
   // is a silently empty result.
   let _ = check_volume(vol, container.fs_oids.length())
+  // A volume that fails to parse is reported and skipped, so one damaged
+  // superblock does not hide a healthy sibling. But if *every* volume asked
+  // for failed, the command did nothing: printing the error and exiting 0 is
+  // what makes a script think the listing succeeded when no entry was ever
+  // read. Track it and fail at the end.
+  let mut volumes = 0
+  let mut unreadable = 0
   let mut i = 0
   while i < container.fs_oids.length() {
-    // `--cat` answers a question about one volume. Applying it to every volume
+    // `--extract` answers a question about one volume. Applying it to every volume
     // would concatenate file 22 of volume 0 with file 22 of volume 1, which is
     // not what a caller redirecting stdout wants.
     if cat >= 0L && i != vol {
       i = i + 1
       continue
     }
+    volumes = volumes + 1
     match read_volume(container, i) {
       Ok(v) => {
         println("")
@@ -210,9 +218,17 @@ fn run(
           extract_inode(v, cat, cat_path)
         }
       }
-      Err(msg) => println("volume \{i}: \{msg}")
+      Err(msg) => {
+        unreadable = unreadable + 1
+        println("volume \{i}: \{msg}")
+      }
     }
     i = i + 1
+  }
+  if volumes > 0 && unreadable == volumes {
+    // The message is already on stderr-bound output above; this only carries
+    // the exit status.
+    raise Failure("no volume could be read")
   }
 }
 
@@ -223,19 +239,15 @@ fn run(
 /// `(parent inode, name)` pairs, and turning those into paths is a walk from
 /// the root that the caller can do. Printing the parent makes that possible
 /// and keeps the output honest about what the format actually holds.
-fn print_tree(v : @lib.Volume, long : Bool) -> Unit {
-  let fs = v.file_system() catch {
-    e => {
-      println("  entries: \{e.to_string()}")
-      return
-    }
-  }
-  let entries = fs.entries() catch {
-    e => {
-      println("  entries: \{e.to_string()}")
-      return
-    }
-  }
+///
+/// A volume whose filesystem tree cannot be read is a failed listing, not an
+/// empty one: it raises rather than printing the error and returning. The
+/// per-entry inode lookup below still reports `<unreadable>` in place, because
+/// one missing inode is damage a listing should surface, not a reason to hide
+/// the other entries - but there is no partial answer to "list this tree".
+fn print_tree(v : @lib.Volume, long : Bool) -> Unit raise Failure {
+  let fs = v.file_system() catch { e => raise Failure(e.to_string()) }
+  let entries = fs.entries() catch { e => raise Failure(e.to_string()) }
   // Both numbers, because they are the two ends of one lookup: the id the
   // volume superblock names and the block the volume's object map answers with.
   println("  fs tree: oid \{fs.root_oid} at block \{fs.root_block}")
@@ -382,9 +394,13 @@ fn main {
   let args = @env.args()
   let opts = parse_args(args) catch {
     e => {
+      // A bad argument is a failure, not a request for help: `--bogus` printed
+      // its error and exited 0, so a script could not tell a mistyped flag
+      // from a successful run. Only an explicit `--help` (or no arguments at
+      // all, below) exits 0 after printing the usage text.
       println("apfsquarry: \{e}")
       usage()
-      return
+      @env.exit(1)
     }
   }
   if opts.usage || opts.path == "" {
@@ -743,4 +759,156 @@ test "a long listing reads each entry's inode" {
     checked = checked + 1
   }
   assert_eq(checked, 12)
+}
+
+///|
+/// Writes the first `n` bytes of a fixture to a path, for a damaged image.
+fn write_prefix(name : String, n : Int32, dest : String) -> Bool {
+  let image = @fs.read_file_to_bytes("internal/fixtures/\{name}") catch {
+    _ => return false
+  }
+  let cut = if image.length() < n { image.length() } else { n }
+  let part = image[0:cut].to_owned()
+  @fs.write_bytes_to_file(dest, part) catch {
+    _ => return false
+  }
+  true
+}
+
+///|
+/// Runs `run`, turning whatever it raises into the message.
+fn try_run(
+  path : String,
+  list : Bool,
+  cat : Int64,
+  cat_path : String,
+  long : Bool,
+  vol : Int32,
+) -> String? {
+  run(path, list, cat, cat_path, long, vol) catch {
+    e => return Some(e.to_string())
+  }
+  None
+}
+
+///|
+test "a truncated image exits non-zero instead of printing and returning 0" {
+  // `fresh.raw` is 8 MB. At 300000 bytes the container superblock and the
+  // volume superblock still parse, but the volume's filesystem tree does not:
+  // the block its map names is past the end of what was read. The command
+  // printed that error and returned 0, so a script saw success for a listing
+  // that produced no entries at all.
+  let dest = "/tmp/apfsquarry-truncated.raw"
+  if !write_prefix("fresh.raw", 300000, dest) {
+    return
+  }
+  match try_run(dest, true, -1L, "", false, 0) {
+    Some(msg) => assert_true(msg.contains("no volume could be read"))
+    None => fail("a truncated image returned success")
+  }
+  @fs.remove_file(dest) catch {
+    _ => ()
+  }
+  // And a whole image still succeeds, so the check above is not a function
+  // that always fails.
+  match try_run("internal/fixtures/fresh.raw", true, -1L, "", false, 0) {
+    Some(msg) => fail("a whole image was refused: \{msg}")
+    None => ()
+  }
+}
+
+///|
+/// A mutable copy of an image. The library's fixture-poking helpers live in
+/// the root package's tests, which this package cannot see, so the three it
+/// needs are repeated here in miniature.
+fn mutable_copy(image : Bytes) -> FixedArray[Byte] {
+  let out : FixedArray[Byte] = FixedArray::make(image.length(), b'\x00')
+  let mut i = 0
+  while i < image.length() {
+    out[i] = image[i]
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn poke_u64_at(image : FixedArray[Byte], offset : Int32, v : UInt64) -> Unit {
+  let mut i = 0
+  while i < 8 {
+    image[offset + i] = ((v >> (8 * i)).to_int() & 0xFF).to_byte()
+    i = i + 1
+  }
+}
+
+///|
+/// Rewrites the Fletcher-64 checksum of one block in place. Same arithmetic as
+/// `refix_checksum_at` in the root package's tests: the stored pair is
+/// `(-(b1 + b2), b2) mod 2^32-1`, not the fold result.
+fn refix_checksum_at(
+  image : FixedArray[Byte],
+  offset : Int32,
+  block_size : Int32,
+) -> Unit {
+  let mut i = 0
+  while i < 8 {
+    image[offset + i] = b'\x00'
+    i = i + 1
+  }
+  let nwords = block_size / 4
+  let mut sum1 : UInt64 = 0UL
+  let mut sum2 : UInt64 = 0UL
+  let mut w = 2
+  while w < nwords {
+    let o = offset + w * 4
+    let word = (image[o].to_int() & 0xFF).reinterpret_as_uint().to_uint64() |
+      ((image[o + 1].to_int() & 0xFF).reinterpret_as_uint().to_uint64() << 8) |
+      ((image[o + 2].to_int() & 0xFF).reinterpret_as_uint().to_uint64() << 16) |
+      ((image[o + 3].to_int() & 0xFF).reinterpret_as_uint().to_uint64() << 24)
+    sum1 = sum1 + word
+    sum2 = sum2 + sum1
+    w = w + 1
+  }
+  sum1 = sum1 % 0xFFFF_FFFFUL
+  sum2 = sum2 % 0xFFFF_FFFFUL
+  let c1 = sum2
+  let c0 = (0xFFFF_FFFFUL - (sum1 + sum2) % 0xFFFF_FFFFUL) % 0xFFFF_FFFFUL
+  let mut k = 0
+  while k < 4 {
+    image[offset + k] = ((c0 >> (8 * k)).to_int() & 0xFF).to_byte()
+    image[offset + 4 + k] = ((c1 >> (8 * k)).to_int() & 0xFF).to_byte()
+    k = k + 1
+  }
+}
+
+///|
+test "a volume whose tree cannot be read fails the listing" {
+  // `print_tree` catches the error from `file_system()` and from `entries()`,
+  // and it used to print the message and return, so the command exited 0 over
+  // a listing that produced no rows. The message was on screen; the exit code
+  // said success.
+  //
+  // A volume whose `apsb_root_tree_oid` is not in its object map reaches that
+  // path without touching anything else: the superblock parses, the volume is
+  // returned, and only the tree lookup fails.
+  let source = @fs.read_file_to_bytes("internal/fixtures/populated.raw") catch {
+    _ => return
+  }
+  let mutable = mutable_copy(source)
+  poke_u64_at(mutable, 143 * 4096 + 136, 0x123456UL)
+  // The volume superblock at block 143 is the one the container map answers
+  // with; refixing its checksum is what lets the block get as far as the tree
+  // lookup rather than failing as damage.
+  refix_checksum_at(mutable, 143 * 4096, 4096)
+  let dest = "/tmp/apfsquarry-bad-tree.raw"
+  @fs.write_bytes_to_file(dest, mutable.unsafe_reinterpret_as_bytes()) catch {
+    _ => return
+  }
+  match try_run(dest, true, -1L, "", false, 0) {
+    Some(msg) =>
+      assert_true(msg.contains("123456") || msg.contains("no mapping"))
+    None => fail("a listing whose tree could not be read returned success")
+  }
+  @fs.remove_file(dest) catch {
+    _ => ()
+  }
 }

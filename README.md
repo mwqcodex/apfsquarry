@@ -108,7 +108,7 @@ f6e11f58a29c75773af6311623cf103268a536cb3d0b7bef268f1a95a1005909  /tmp/big.bin
   The size comes from the inode's `DSTREAM` xfield - not from the extent list,
   whose last run is padded to a block boundary - and the bytes are gathered
   from the file-extent records, which may be several runs with holes between
-  them. `Filesystem::inode(inode)` gives the mode, size, name and extent list;
+  them. `FileSystem::inode(inode)` gives the mode, size, name and extent list;
   `readlink(inode)` gives a symlink's target, which APFS stores as an xattr
   rather than a data stream;
 - **Multi-level filesystem trees**: a volume with more than a leaf's worth of
@@ -214,10 +214,11 @@ a bug in the B-tree, and a test that fails should say which layer it was in.
 ```
 moon test --target native
 moon test --target wasm-gc
+moon test --target js
 ```
 
-86 tests: 27 that read the committed images and exercise the format end to end,
-40 that cover the edges the fixtures do not reach, and 19 for the command line.
+88 tests: 27 that read the committed images and exercise the format end to end,
+40 that cover the edges the fixtures do not reach, and 21 for the command line.
 
 The edge cases are every error variant
 rendered, a block size of zero, a negative block number, an unmapped virtual
@@ -225,8 +226,8 @@ object id, an entry index past the end of a node, a block that verifies but is
 too short for its header, and the length boundaries on a directory record's
 key and value.
 
-Both backends, because `Int` is 32 bits on one and 64 on the other, and every
-offset here is an `Int64` precisely so that the two agree.
+All three backends, because `Int` is 32 bits on wasm-gc and js and 64 on native,
+and every offset here is an `Int64` precisely so that they agree.
 
 The fixtures in `internal/fixtures` were written by macOS: `fresh.raw` by
 `hdiutil create -fs APFS` as a whole-disk image, and `populated.raw` cut from

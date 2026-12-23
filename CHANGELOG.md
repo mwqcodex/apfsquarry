@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.4.3
+
+Three failure paths that printed an error and exited 0. All three are the same
+shape: a listing, a volume, or a whole command that produced nothing, with a
+status a script reads as success.
+
+### Fixed
+
+- a truncated image listed as success. `run` caught a volume-read failure and
+  skipped that volume, which is right when a container holds several volumes and
+  one is damaged - but with one volume it meant the only volume failed and the
+  command returned 0 over an empty listing. Now, when every volume asked for
+  fails to read, the command exits 1. A whole image still exits 0;
+- `--list` on a volume whose `apsb_root_tree_oid` is not in the volume's object
+  map printed the tree lookup's error and returned 0. `print_tree` now raises,
+  so the exit code follows the message;
+- an unknown option such as `--bogus` printed the error and the usage and exited
+  0. `--help` and no arguments still exit 0, but a rejected command line exits 1.
+
+### Tests
+
+88, up from 86. The two new ones are in `cmd/main/main.mbt`, each verified to
+fail when its fix is reverted: a 300000-byte prefix of `fresh.raw` must raise
+"no volume could be read", and a copy of `populated.raw` with the volume
+superblock's `apsb_root_tree_oid` overwritten (and its checksum refixed, so the
+block parses and only the tree lookup fails) must fail the listing.
+
+### CI
+
+The Linux job now runs `moon test --target js` as well, so all three backends
+the README lists are run in CI rather than two of them.
+
+### Docs
+
+README ties `Filesystem::inode` to the name the code uses, `FileSystem::inode`,
+and a stale `--cat` comment became `--extract`.
+
 ## 0.4.2
 
 Three guards a mutation sweep had been leaving alive, and a correction to what
