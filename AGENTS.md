@@ -148,9 +148,10 @@ through the same map. `FileSystem::walk` is the one implementation of that rule;
 descent rule would be three places to get it wrong.
 
 A volume needs a second level sooner than expected: the 16 MB fixture's tree is
-a single leaf, and a 24 MB volume with 120 files has a level-1 root with 13
-children. Refusing interior nodes made the reader work on small images and
-nothing else, which is not a boundary anyone would accept.
+a single leaf, while a 24 MB volume with 120 files made during development had
+a level-1 root with 13 children, and the committed 4 MB `deepmap.raw` (2400
+files) has a three-level tree. Refusing interior nodes made the reader work on
+small images and nothing else, which is not a boundary anyone would accept.
 
 The descent has a depth limit. A crafted image whose child points back at an
 ancestor recursed until it segfaulted - for a tool whose purpose is reading

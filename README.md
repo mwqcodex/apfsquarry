@@ -102,7 +102,7 @@ outside the set it knows. Every image in the repository was written by macOS
 26.6 (`newfs_apfs (2811.160.7.0.4)`) and says `VERSION2`. What is refused,
 by name, is:
 
-- **version 1 containers** (bit 0 instead of bit 1) - the 2017 layout,
+- **version 1 containers** (bit 0 instead of bit 1) - the early layout,
   whose offsets this reader was not checked against;
 - **unknown container or volume incompatible bits** - a bit not in the
   known set means the format has said the layout may differ, and guessing is
@@ -163,9 +163,9 @@ bits so a caller can see what it is reading.
   fixture against under half a second through the table;
 - **Multi-level filesystem trees**: a volume with more than a leaf's worth of
   records has an interior root, and the walk descends through it, resolving
-  each child through the volume's own object map. A 24 MB volume with 120 files
-  has a level-1 root with 13 children, and the 4 MB `deepmap.raw` fixture's
-  two-level tree reads correctly;
+  each child through the volume's own object map. The committed `deepmap.raw`
+  (2400 files, 4 MB) has a three-level tree - root at level 2 - and reads in
+  full;
 - **Multi-level object maps**: an object map is a B-tree too, and macOS moves
   a volume's map from one leaf to a root with two children at around two
   thousand inodes. The map search descends interior nodes, following the
@@ -271,7 +271,7 @@ moon test --target wasm-gc
 moon test --target js
 ```
 
-101 tests: 40 that read the committed images and exercise the format end to end,
+100 tests: 39 that read the committed images and exercise the format end to end,
 40 that cover the edges the fixtures do not reach, and 21 for the command line.
 
 The edge cases are every error variant
@@ -290,16 +290,17 @@ file, and `deepmap.raw` a 4 MB volume with 2400 empty files, whose object map
 is a root with two children rather than one leaf. `scripts/make_fixtures.sh`
 regenerates them on macOS.
 
-Five more variants are *not* committed as images. Each is `populated.raw`
-with a handful of bytes changed and that block's checksum recomputed, and each
-is built in memory by the test that needs it: a second occupied `nx_fs_oid`
-slot, a superblock whose block size disagrees with the reader's, a volume map
-that answers with a valid block of the wrong kind, three names rewritten in
-place to reach the 2-byte, 3-byte and invalid UTF-8 paths, and the only volume
-moved to slot 99 of 100. They exist because a real image cannot reach the
-check they reach. Committing them would be 80 MB for four checks - and the
-derivation in code is the version a reader can audit, which a binary diff is
-not.
+Eighteen tests are too, each building its image in memory: `populated.raw` or
+`deepmap.raw` with a handful of bytes changed and that block's checksum
+recomputed. Among them: a second occupied `nx_fs_oid` slot, a
+superblock whose block size disagrees with the reader's, a volume map that
+answers with a valid block of the wrong kind, three names rewritten in place to
+reach the 2-byte, 3-byte and invalid UTF-8 paths, the only volume moved to
+slot 99 of 100, a file in two runs with a hole between them, a symlink whose
+target length overruns its record, the map root pointing at itself, and the
+version / incompat / Fusion refusals. They exist because a real image cannot
+reach the check they reach, and a derivation in code is the version a reader
+can audit - a binary diff is not.
 
 The tests that matter are the ones that use those bytes rather than bytes
 assembled by hand. Three bugs were found by reading those bytes by hand, and

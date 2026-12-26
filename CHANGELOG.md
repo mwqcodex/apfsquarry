@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.5.2
+
+A final pass over the CLI and the fixtures.
+
+### Removed
+
+- the opt-in `multilevel.raw` test and `scripts/make_fixtures.sh --big`. Its
+  image was never committed, so the test only ever skipped, and the committed
+  `deepmap.raw` covers a three-level tree since 0.5.0. A test that always
+  skips says less than no test. The suite is 100 tests, all of which run.
+
+### Fixed
+
+- the usage text (``--help``) did not mention `-h`, `--help` or `--long`,
+  and spelled the extract argument two ways (`--extract=INODE:PATH` in the
+  synopsis, `--extract=N:P` in the list). Both now say the same thing;
+- the manual macOS CI leg ran native and wasm-gc but not js, while the
+  README says all three backends are run. It now runs js too.
+
+### Docs
+
+The README and the application document were checked against the code
+line by line: the "five more variants" paragraph became the eighteen
+derived-image tests that actually exist, and the version statement no
+longer puts a date on version 1 that the repository cannot back up.
+
 ## 0.5.1
 
 One performance fix found by checking the 0.5.0 fixtures, and a guard it

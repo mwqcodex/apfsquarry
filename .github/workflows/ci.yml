@@ -103,6 +103,9 @@ jobs:
       - name: Test (wasm-gc)
         run: moon test --target wasm-gc
 
+      - name: Test (js)
+        run: moon test --target js
+
       - name: Read the committed fixtures
         run: |
           moon run cmd/main -- internal/fixtures/fresh.raw

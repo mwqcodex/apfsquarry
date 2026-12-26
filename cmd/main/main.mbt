@@ -144,13 +144,18 @@ fn usage() -> Unit {
   println("apfsquarry - read an APFS image without mounting it")
   println("")
   println(
-    "usage: moon run cmd/main -- [-l] [--extract=INODE:PATH] [--vol=N] <image>",
+    "usage: moon run cmd/main -- [-l] [--long] [--extract=INODE:PATH] [--vol=N] <image>",
   )
   println("")
-  println("  -l, --list         list every directory entry in the volume")
-  println("      --extract=N:P  write the bytes of inode N to file P")
-  println("      --long         with --list, also print mode, size and extents")
-  println("      --vol=N        which volume to read, default 0")
+  println("  -l, --list             list every directory entry in the volume")
+  println(
+    "      --long             with --list, also print mode, size and extents",
+  )
+  println(
+    "      --extract=INODE:PATH  write the bytes of inode INODE to file PATH",
+  )
+  println("      --vol=N            which volume to read, default 0")
+  println("  -h, --help             print this text")
   println("")
   println("Prints the container, its volumes, and for each volume the record")
   println("counts it records. An image may be a bare container or a whole-disk")
