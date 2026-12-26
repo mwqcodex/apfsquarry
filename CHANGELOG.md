@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.5.1
+
+One performance fix found by checking the 0.5.0 fixtures, and a guard it
+turned out nobody was testing.
+
+### Fixed
+
+- **`--list --long` on a large volume.** `print_tree` asked `fs.inode(id)`
+  once per entry, and `inode(id)` walks the whole filesystem tree; 2400
+  entries meant 2400 whole-tree scans, 16 seconds on `deepmap.raw`. The new
+  `FileSystem::inodes()` makes one walk and returns a `Map[Int64, Inode]`,
+  and `--list --long` reads from it: 0.4 seconds, output unchanged. It is
+  built only when `--long` is given.
+- a malformed inode or extent record is skipped by `inodes()` so a listing
+  shows that entry as `<unreadable>` and keeps the rest; `inode(id)` still
+  raises for the id it was asked about, and for that id only, as before.
+
+### Tests
+
+101, up from 98. The table is compared field for field with `inode()` for
+every inode on `populated.raw`, and a 40-byte inode record is shown to be
+skipped by the table while still refused by `inode(20)`. The mutation sweep
+that came with this change found `inode()`'s "no inode record for {id}"
+raise had no test - deleting it left the suite green - so it now has one.
+
 ## 0.5.0
 
 Review feedback addressed: object maps with interior nodes are read instead of

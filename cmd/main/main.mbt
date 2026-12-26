@@ -250,6 +250,15 @@ fn run(
 fn print_tree(v : @lib.Volume, long : Bool) -> Unit raise Failure {
   let fs = v.file_system() catch { e => raise Failure(e.to_string()) }
   let entries = fs.entries() catch { e => raise Failure(e.to_string()) }
+  // `--long` needs every entry's inode. Asking `fs.inode(id)` per entry is a
+  // whole-tree scan per row - 16 seconds for the 2400-file fixture - so the
+  // inodes come from one walk into a table instead. It is built only when
+  // `--long` is set: a plain listing does not need it.
+  let table = if long {
+    Some(fs.inodes() catch { e => raise Failure(e.to_string()) })
+  } else {
+    None
+  }
   // Both numbers, because they are the two ends of one lookup: the id the
   // volume superblock names and the block the volume's object map answers with.
   println("  fs tree: oid \{fs.root_oid} at block \{fs.root_block}")
@@ -261,14 +270,15 @@ fn print_tree(v : @lib.Volume, long : Bool) -> Unit raise Failure {
       Symlink => "l"
       Other(_) => "?"
     }
-    if long {
+    if table is Some(t) {
       // The inode is a second lookup beyond the directory record, and it can
       // fail on its own - a record pointing at an inode that is not in the
       // tree is exactly the sort of damage a listing exists to expose. One
       // unreadable inode is reported in place rather than aborting the
       // listing.
-      let ino = fs.inode(e.file_id) catch {
-        _ => {
+      let ino = match t.get(e.file_id) {
+        Some(i) => i
+        None => {
           println(
             "    \{e.parent}/\{e.name}  \{kind}  inode \{e.file_id}  <unreadable>",
           )

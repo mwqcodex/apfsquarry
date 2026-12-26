@@ -194,13 +194,70 @@ fn xfield(bytes : Bytes, want : Int32) -> Bytes? {
 }
 
 ///|
+/// Decodes an inode record's value: the fixed fields, the `DSTREAM` size and
+/// the inode's own name.
+///
+/// Shared by `inode` (which raises on a malformed record it is looking for)
+/// and `inodes` (which skips one it is not).
+fn decode_inode_record(id : Int64, vb : Bytes) -> Inode raise DecodeError {
+  if vb.length() < INODE_FIXED_SIZE {
+    raise Corrupt(
+      what="inode record",
+      detail="inode \{id} has a \{vb.length()}-byte value, shorter than its \{INODE_FIXED_SIZE}-byte fixed part",
+    )
+  }
+  let parent = u64_le(vb, 0).reinterpret_as_int64()
+  let mode = u16_at(vb, 80)
+  let mut size : Int64 = 0L
+  let dstream = xfield(vb, INO_EXT_TYPE_DSTREAM)
+  match dstream {
+    Some(d) => size = u64_le(d, 0).reinterpret_as_int64()
+    None => ()
+  }
+  let mut name = ""
+  let own_name = xfield(vb, INO_EXT_TYPE_NAME)
+  match own_name {
+    // The stored name carries a trailing NUL, which the size counts.
+    Some(n) => name = string_of_bytes(trim_trailing_nuls(n))
+    None => ()
+  }
+  { id, parent, mode, size, name, extents: [], }
+}
+
+///|
+/// Decodes a file-extent record into the run it describes.
+fn decode_extent_record(
+  id : Int64,
+  kb : Bytes,
+  vb : Bytes,
+) -> Extent raise DecodeError {
+  if vb.length() < 16 {
+    raise Corrupt(
+      what="file extent record",
+      detail="inode \{id} has a \{vb.length()}-byte extent, shorter than 16",
+    )
+  }
+  let len_and_flags = u64_le(vb, 0)
+  {
+    // `j_file_extent_key_t` is the key word then the logical offset.
+    logical: u64_le(kb, 8),
+    length: (len_and_flags & EXTENT_LEN_MASK).reinterpret_as_int64(),
+    block: u64_le(vb, 8).reinterpret_as_int64(),
+  }
+}
+
+///|
 /// Reads the inode with the given number.
 ///
-/// This scans the whole tree, because the tree is ordered by
+/// This scans the tree from the root, because the tree is ordered by
 /// `(parent inode, record type, name)` and an inode record is keyed by the
-/// inode itself: no ordering makes "find inode 22" a lookup. The fixture holds
-/// 44 records, so a scan is the honest implementation. An index over inode
-/// numbers would be faster and would still be built by scanning once.
+/// inode itself: no ordering makes "find inode 22" a lookup. A malformed
+/// record for `id` is an error - the caller asked for that inode.
+///
+/// A caller that wants many inodes should use `inodes()`, which makes the same
+/// walk once and builds a table. `--list --long` on the 2400-file fixture
+/// took 16 seconds through one call per entry and takes under half a second
+/// through the table: it was one whole-tree scan per row.
 ///
 /// Extents and the inode record are separate records with the same object id,
 /// so one pass collects both. They have to be paired: an extent list without
@@ -232,40 +289,14 @@ pub fn FileSystem::inode(
     }
     let record_type = word >> OBJ_TYPE_SHIFT
     if record_type == RECORD_TYPE_INODE {
-      if vb.length() < INODE_FIXED_SIZE {
-        raise Corrupt(
-          what="inode record",
-          detail="inode \{id} has a \{vb.length()}-byte value, shorter than its \{INODE_FIXED_SIZE}-byte fixed part",
-        )
-      }
-      parent = u64_le(vb, 0).reinterpret_as_int64()
-      mode = u16_at(vb, 80)
-      let dstream = xfield(vb, INO_EXT_TYPE_DSTREAM)
-      match dstream {
-        Some(d) => size = u64_le(d, 0).reinterpret_as_int64()
-        None => ()
-      }
-      let own_name = xfield(vb, INO_EXT_TYPE_NAME)
-      match own_name {
-        // The stored name carries a trailing NUL, which the size counts.
-        Some(n) => name = string_of_bytes(trim_trailing_nuls(n))
-        None => ()
-      }
+      let ino = decode_inode_record(id, vb)
+      parent = ino.parent
+      mode = ino.mode
+      size = ino.size
+      name = ino.name
       saw_inode = true
     } else if record_type == RECORD_TYPE_FILE_EXTENT {
-      if vb.length() < 16 {
-        raise Corrupt(
-          what="file extent record",
-          detail="inode \{id} has a \{vb.length()}-byte extent, shorter than 16",
-        )
-      }
-      let len_and_flags = u64_le(vb, 0)
-      extents.push({
-        // `j_file_extent_key_t` is the key word then the logical offset.
-        logical: u64_le(kb, 8),
-        length: (len_and_flags & EXTENT_LEN_MASK).reinterpret_as_int64(),
-        block: u64_le(vb, 8).reinterpret_as_int64(),
-      })
+      extents.push(decode_extent_record(id, kb, vb))
     }
     false
   })
@@ -273,6 +304,84 @@ pub fn FileSystem::inode(
     raise Corrupt(what="inode", detail="no inode record for \{id}")
   }
   { id, parent, mode, size, name, extents, }
+}
+
+///|
+/// `decode_inode_record`, returning `None` instead of raising.
+///
+/// For the table builder, which skips a malformed record so the rest of the
+/// listing still shows up.
+fn try_decode_inode_record(id : Int64, vb : Bytes) -> Inode? {
+  let r = decode_inode_record(id, vb) catch { _ => return None }
+  Some(r)
+}
+
+///|
+/// `decode_extent_record`, returning `None` instead of raising.
+fn try_decode_extent_record(id : Int64, kb : Bytes, vb : Bytes) -> Extent? {
+  let r = decode_extent_record(id, kb, vb) catch { _ => return None }
+  Some(r)
+}
+
+///|
+/// Every inode in the volume, keyed by its number, from one walk of the tree.
+///
+/// The same records `inode` reads, collected in a single pass: an inode record
+/// gives the metadata and a file-extent record with the same object id gives
+/// a run of the data. Both are needed to read a file, and both come out of the
+/// one walk. Records whose type is neither - directory records (9) and xattrs
+/// (4) - are skipped: they are not inodes.
+///
+/// A malformed inode or extent record is skipped rather than raised. This is
+/// the table a listing builds to show many inodes at once, and one damaged
+/// record among thousands should not hide the rest: the entry appears as
+/// `<unreadable>` in the listing. `inode(id)` is the call that raises on a bad
+/// record, because there the caller asked for that specific inode.
+pub fn FileSystem::inodes(
+  self : FileSystem,
+) -> Map[Int64, Inode] raise DecodeError {
+  let table : Map[Int64, Inode] = Map([])
+  // Extent records can sit before or after the inode record they belong to
+  // depending on the tree order (a record type is part of the sort key), so
+  // they are collected separately and attached in a second step. An extent
+  // whose inode record never shows up is not an inode and does not enter the
+  // table.
+  let runs : Map[Int64, Array[Extent]] = Map([])
+  // `walk` raises on the tree errors it always does (a corrupt node, a cycle,
+  // a child the map cannot resolve). Those fail this call like they fail
+  // `entries`; what is skipped below is only a record whose own value is
+  // malformed.
+  let _ = self.walk(self.root_block, fn(kb : Bytes, vb : Bytes) -> Bool {
+    if kb.length() < 8 {
+      return false
+    }
+    let word = u64_le(kb, 0)
+    let id = (word & OBJ_ID_MASK).reinterpret_as_int64()
+    let record_type = word >> OBJ_TYPE_SHIFT
+    if record_type == RECORD_TYPE_INODE {
+      match try_decode_inode_record(id, vb) {
+        Some(ino) => table.set(id, ino)
+        None => ()
+      }
+    } else if record_type == RECORD_TYPE_FILE_EXTENT {
+      match try_decode_extent_record(id, kb, vb) {
+        Some(ext) =>
+          match runs.get(id) {
+            Some(list) => list.push(ext)
+            None => runs.set(id, [ext])
+          }
+        None => ()
+      }
+    }
+    false
+  })
+  for id, list in runs {
+    match table.get(id) {
+      Some(ino) => table.set(id, { ..ino, extents: list, })
+      None => ()
+    }
+  }
+  table
 }
 
 ///|

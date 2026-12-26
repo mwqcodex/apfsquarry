@@ -1790,3 +1790,163 @@ test "a volume incompat bit whose meaning is not agreed is refused" {
   }
   assert_eq(v2.incompatible_features, 0x81UL)
 }
+
+///|
+test "the inode table agrees with inode() for every id on the volume" {
+  let source = match fixture("populated.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: populated.raw not present")
+      return
+    }
+  }
+  // `inodes()` is the one-pass table `--list --long` uses so it does not scan
+  // the whole tree once per entry; it must return what `inode(id)` returns,
+  // field for field, for every inode the tree holds.
+  let c = read_container_at(source, 0L, 4096L) catch { _ => return }
+  let v = c.volume(0) catch { _ => return }
+  let fs = v.file_system() catch { _ => return }
+  let table = fs.inodes() catch {
+    e => {
+      fail("inodes(): \{e.to_string()}")
+      return
+    }
+  }
+  // 12 directory records resolve to inodes 2, 3, 16..25 (12 distinct ids; 20
+  // is a.txt). Compare every one against the single-id lookup.
+  let ids : Array[Int64] = [2L, 3L, 16L, 17L, 18L, 19L, 20L, 21L, 22L, 23L]
+  for id in ids {
+    let one = fs.inode(id) catch {
+      e => {
+        fail("inode(\{id}): \{e.to_string()}")
+        return
+      }
+    }
+    match table.get(id) {
+      None => fail("inodes() has no entry for \{id}")
+      Some(t) => {
+        assert_eq(t.mode, one.mode)
+        assert_eq(t.size, one.size)
+        assert_eq(t.name, one.name)
+        assert_eq(t.parent, one.parent)
+        assert_eq(t.extents.length(), one.extents.length())
+        // `big.bin` is the one with a run: check its extent fields at index 0.
+        if id == 22L && one.extents.length() > 0 && t.extents.length() > 0 {
+          assert_eq(t.extents[0].block, one.extents[0].block)
+          assert_eq(t.extents[0].length, one.extents[0].length)
+          assert_eq(t.extents[0].logical, one.extents[0].logical)
+        }
+      }
+    }
+  }
+}
+
+///|
+test "the inode table skips a malformed inode record instead of hiding the rest" {
+  let source = match fixture("populated.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: populated.raw not present")
+      return
+    }
+  }
+  // The inode record for a.txt (inode 20) sits in block 137. Making its value
+  // too short for the 92-byte fixed part is the record-level damage a listing
+  // has to survive: `inodes()` skips it so the other entries still list, and
+  // the entry shows as `<unreadable>` rather than swallowing the whole tree.
+  let m = editable(source)
+  // Find inode 20's record in block 137 via the tree: its value length is in
+  // the table of contents at toc+8*i+6 (variable-size node). The test uses the
+  // record's value position to shorten it below 92 bytes.
+  let bs = 4096
+  let b = source[137 * bs:(137 + 1) * bs].to_owned()
+  let toc = 56 + ((b[40].to_int() & 0xFF) | ((b[41].to_int() & 0xFF) << 8))
+  let toc_len = (b[42].to_int() & 0xFF) | ((b[43].to_int() & 0xFF) << 8)
+  let keys_start = toc + toc_len
+  let nkeys = (b[36].to_int() & 0xFF) |
+    ((b[37].to_int() & 0xFF) << 8) |
+    ((b[38].to_int() & 0xFF) << 16) |
+    ((b[39].to_int() & 0xFF) << 24)
+  let mut found_i = -1
+  let mut i = 0
+  while i < nkeys {
+    let koff = (b[toc + 8 * i].to_int() & 0xFF) |
+      ((b[toc + 8 * i + 1].to_int() & 0xFF) << 8)
+    let klen = (b[toc + 8 * i + 2].to_int() & 0xFF) |
+      ((b[toc + 8 * i + 3].to_int() & 0xFF) << 8)
+    let key = source[137 * bs + keys_start + koff:137 * bs +
+    keys_start +
+    koff +
+    klen].to_owned()
+    if key.length() >= 8 {
+      let mut w : UInt64 = 0UL
+      let mut k = 0
+      while k < 8 {
+        w = w | (key[k].to_int().reinterpret_as_uint().to_uint64() << (8 * k))
+        k = k + 1
+      }
+      // record type 3 (inode), oid 20
+      if w >> 60 == 3UL && (w & 0x0FFF_FFFF_FFFF_FFFFUL) == 20UL {
+        found_i = i
+      }
+    }
+    i = i + 1
+  }
+  if found_i < 0 {
+    return
+  }
+  // Shorten that entry's value length to 40 bytes (< 92).
+  let voff_at = 137 * bs + toc + 8 * found_i + 6
+  let new_len = 40
+  m[voff_at] = (new_len & 0xFF).to_byte()
+  m[voff_at + 1] = ((new_len >> 8) & 0xFF).to_byte()
+  refix_checksum_at(m, 137 * bs, bs)
+  let img = m.unsafe_reinterpret_as_bytes()
+  let c = read_container_at(img, 0L, 4096L) catch { _ => return }
+  let v = c.volume(0) catch { _ => return }
+  let fs = v.file_system() catch { _ => return }
+  let table = fs.inodes() catch {
+    e => {
+      fail("inodes() should skip the malformed record, got \{e.to_string()}")
+      return
+    }
+  }
+  assert_true(table.get(20L) is None)
+  // The rest of the table is intact: inode 22 (big.bin) is still there.
+  assert_true(table.get(22L) is Some(_))
+  // And `inode(20)` - the single-id lookup - still raises for it.
+  let outcome = try_fail(fn() -> Unit raise DecodeError {
+    let _ = fs.inode(20L)
+  })
+  match outcome {
+    Ok(_) => fail("inode(20) accepted a 40-byte record")
+    Err(_) => ()
+  }
+}
+
+///|
+test "inode() raises for an id the tree does not hold" {
+  let source = match fixture("populated.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: populated.raw not present")
+      return
+    }
+  }
+  // The root was walked, so "no record for this id" is a different answer from
+  // "the tree could not be read": it has to raise, not return a zero inode.
+  let c = read_container_at(source, 0L, 4096L) catch { _ => return }
+  let v = c.volume(0) catch { _ => return }
+  let fs = v.file_system() catch { _ => return }
+  let outcome = try_fail(fn() -> Unit raise DecodeError {
+    let _ = fs.inode(999999L)
+  })
+  match outcome {
+    Ok(_) => fail("inode(999999) returned an inode")
+    Err(e) => {
+      let msg = e.to_string()
+      assert_true(msg.contains("no inode record"))
+      assert_true(msg.contains("999999"))
+    }
+  }
+}

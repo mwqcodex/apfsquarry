@@ -135,6 +135,7 @@ pub(all) struct FileSystem {
 }
 pub fn FileSystem::entries(Self) -> Array[DirEntry] raise DecodeError
 pub fn FileSystem::inode(Self, Int64) -> Inode raise DecodeError
+pub fn FileSystem::inodes(Self) -> Map[Int64, Inode] raise DecodeError
 pub fn FileSystem::list(Self, Int64) -> Array[DirEntry] raise DecodeError
 pub fn FileSystem::read_file(Self, Int64) -> Bytes raise DecodeError
 pub fn FileSystem::readlink(Self, Int64) -> String raise DecodeError

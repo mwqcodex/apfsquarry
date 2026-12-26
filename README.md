@@ -157,7 +157,10 @@ bits so a caller can see what it is reading.
   from the file-extent records, which may be several runs with holes between
   them. `FileSystem::inode(inode)` gives the mode, size, name and extent list;
   `readlink(inode)` gives a symlink's target, which APFS stores as an xattr
-  rather than a data stream;
+  rather than a data stream. `FileSystem::inodes()` returns every inode from
+  one walk as a table, which is what `--list --long` uses: a `inode(id)` per
+  listed entry is a whole-tree scan per row, 16 seconds on the 2400-file
+  fixture against under half a second through the table;
 - **Multi-level filesystem trees**: a volume with more than a leaf's worth of
   records has an interior root, and the walk descends through it, resolving
   each child through the volume's own object map. A 24 MB volume with 120 files
@@ -268,7 +271,7 @@ moon test --target wasm-gc
 moon test --target js
 ```
 
-98 tests: 37 that read the committed images and exercise the format end to end,
+101 tests: 40 that read the committed images and exercise the format end to end,
 40 that cover the edges the fixtures do not reach, and 21 for the command line.
 
 The edge cases are every error variant
