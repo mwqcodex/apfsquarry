@@ -39,6 +39,17 @@ pub(all) struct Volume {
   file_count : Int64
   dir_count : Int64
   block_size : Int64
+  /// `apfs_formatted_by.id` - the program that created the volume, e.g.
+  /// `newfs_apfs (2811.160.7.0.4)`. It is the closest thing an APFS image
+  /// carries to a version number: the format has no single version field,
+  /// only feature bits and the name of the tool that last laid the volume
+  /// out. Kept so a caller can print it rather than guess.
+  formatted_by : String
+  /// `apfs_incompatible_features` - the flags that say the reader must
+  /// understand a feature to read the volume correctly. Unknown bits are
+  /// refused rather than ignored: a flag this reader does not know is the
+  /// format saying "the layout changed".
+  incompatible_features : UInt64
 }
 
 ///|
@@ -49,6 +60,30 @@ const APSB_MAGIC : UInt32 = 0x42535041
 /// `APFS_VOL_ROLE_*` bits live in the volume's incompatible features; the
 /// first bit of interest here is the encryption flag in `apfs_fs_flags`.
 const APFS_FS_UNENCRYPTED : UInt64 = 0x0000_0001UL
+
+///|
+/// The volume incompatible-feature bits this reader understands.
+///
+/// Each one changes what a writer may do, not the layout of the structures
+/// this reader walks:
+///
+///   - `CASE_INSENSITIVE` (0x1): names compare without case
+///   - `DATALESS_SNAPS` (0x2): snapshots that do not carry data
+///   - `ENC_ROLLED` (0x4): a key-rolled encrypted volume (file data is
+///     refused by `read_file` anyway)
+///   - `NORMALIZATION_INSENSITIVE` (0x8): names are not normalised
+///   - `INCOMPLETE_RESTORE` (0x10): an interrupted restore
+///   - `SEALED_VOLUME` (0x20): signed system volume (the signature is not
+///     verified; the trees read the same)
+///   - `EXTENT_PREALLOC_FLAG` (0x80): an extent may run past end of file;
+///     `read_file` clips at the `DSTREAM` size so it reads correctly
+///
+/// Bits 0x40 (called PFK or reserved depending on the source) and 0x100
+/// (secondary filesystem root) are not accepted: their meaning is not
+/// agreed between the two reference headers, and a reader that does not
+/// know what a bit means cannot know whether the layout it reads is the one
+/// the offsets were verified against.
+const APFS_KNOWN_INCOMPAT : UInt64 = 0xBFUL
 
 ///|
 /// `APFS_INCOMPAT_CASE_INSENSITIVE` in the volume's incompatible features.
@@ -87,6 +122,10 @@ pub fn parse_volume(
     )
   }
   let incompat = read_u64_at(bytes, 56L, "apfs_incompatible_features")
+  let unknown = incompat & (0xFFFF_FFFF_FFFF_FFFFUL ^ APFS_KNOWN_INCOMPAT)
+  if unknown != 0UL {
+    raise Unsupported(what="volume incompatible features 0x\{hex64(unknown)}")
+  }
   // These three tree pointers sit eight bytes later in the published
   // `apfs_superblock_t` (120, 128, 136) than they do in the images this
   // reader was checked against (128, 136, 144). The published layout has
@@ -117,6 +156,26 @@ pub fn parse_volume(
     name_buf[j] = bytes[off]
     j = j + 1
   }
+  // `apfs_formatted_by.id` is a 32-byte name at byte 272 of the volume
+  // superblock, then a u64 timestamp and a u64 xid; only the name is kept.
+  let by_buf = FixedArray::make(32, b'\x00')
+  let mut b = 0
+  while b < 32 {
+    let off = 272 + b
+    if off >= bytes.length() {
+      break
+    }
+    by_buf[b] = bytes[off]
+    b = b + 1
+  }
+  let mut by_end = 0
+  while by_end < 32 {
+    if by_buf[by_end] == b'\x00' {
+      break
+    }
+    by_end = by_end + 1
+  }
+  let formatted_by = bytes_to_string(by_buf[:by_end])
   let mut name_end = 0
   while name_end < 256 {
     if name_buf[name_end] == b'\x00' {
@@ -137,6 +196,8 @@ pub fn parse_volume(
     file_count: num_files,
     dir_count: num_directories,
     block_size: container.block_size,
+    formatted_by,
+    incompatible_features: incompat,
   }
 }
 

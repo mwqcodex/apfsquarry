@@ -291,6 +291,13 @@ pub fn FileSystem::read_file(
   self : FileSystem,
   id : Int64,
 ) -> Bytes raise DecodeError {
+  // An encrypted volume's file data is ciphertext. The volume superblock and
+  // the directory records are readable, so a listing works, but handing the
+  // bytes back as if they were the file's content would be a wrong answer
+  // that looks like a right one: the reader has no keybag, and says so.
+  if self.volume.encrypted {
+    raise Unsupported(what="file data in an encrypted volume")
+  }
   let ino = self.inode(id)
   if ino.size < 0L {
     raise BadValue(field="inode size", value=ino.size)

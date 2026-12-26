@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.5.0
+
+Review feedback addressed: object maps with interior nodes are read instead of
+refused, and the compatibility target is stated rather than implied.
+
+### Fixed
+
+- **object maps with interior nodes.** `search_map` raised `Unsupported` when
+  the map's root was not a leaf. macOS switches a volume's map to a root with
+  two children somewhere around two thousand inodes, so a 2300-file volume
+  listed as an error. The search now descends: it follows the last entry whose
+  key is not greater than the oid (interior entries are lower bounds of their
+  children), reads the child's `oid_t`, checks the block it names has that
+  oid, and continues. Depth is bounded (`MAX_MAP_DEPTH`) so a crafted
+  self-referential map is a diagnosis rather than a stack overflow. The new
+  committed fixture `deepmap.raw` (4 MB, 2400 files, made by `hdiutil` on
+  macOS 26.6) has a level-1 volume map and a level-2 filesystem tree; its
+  2400 files list in full;
+- **encrypted volume data.** `read_file` on a volume whose `apfs_fs_flags`
+  lacks `APFS_FS_UNENCRYPTED` returns `Unsupported` instead of handing back
+  ciphertext as if it were file content. Listings on encrypted volumes still
+  work.
+
+### Added
+
+- **the compatibility target, in code.** `read_container_at` refuses a
+  version 1 container, any unknown `nx_incompatible_features` bit, and Fusion
+  containers (the second tier is a separate device). `parse_volume` refuses
+  any unknown `apfs_incompatible_features` bit. The known sets are named in
+  the README's new "Version and compatibility target" section, alongside what
+  is read and what is not;
+- **`Volume.formatted_by`** (`apfs_formatted_by.id`, e.g.
+  `newfs_apfs (2811.160.7.0.4)`) and **`Volume.incompatible_features`**, so a
+  caller can see what wrote a volume and what it declares. `--list` prints
+  both.
+
+### Tests
+
+98, up from 88: the multi-level map (full listing, child-oid check, cycle
+depth limit), encrypted `read_file`, `formatted_by` and the incompat bits,
+version 1 and Fusion refusals, and the narrowed volume incompat set. Each new
+guard was mutated back out and a test went red.
+
+### Fixtures
+
+`deepmap.raw` (4 MB) is made by `scripts/make_fixtures.sh` alongside the other
+two, and `--check` verifies it still describes the same volume.
+
 ## 0.4.3
 
 Three failure paths that printed an error and exited 0. All three are the same

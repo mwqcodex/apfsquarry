@@ -190,13 +190,18 @@ Each of these is reported as `Unsupported` rather than half-implemented, and
 the distinction matters: a reader that guesses returns wrong answers that look
 like right ones.
 
-- encrypted volume data (the keybag machinery)
+- encrypted volume data (the keybag machinery): `read_file` refuses with
+  `Unsupported`; the metadata and a listing still work
 - compressed file data (`com.apple.decmpfs`) - the bytes are not the file's
-  bytes and the decompressor is not here
-- object maps with interior nodes (the *filesystem* tree's interior nodes are
-  handled; an object map is a different tree)
+  bytes and the decompressor is not here; `read_file` returns what the extents
+  hold (usually nothing) rather than decompressing
 - snapshot traversal
 - any writing at all
+
+Object maps with interior nodes *were* on this list and no longer are: the
+map search descends them. A 4 MB volume with 2400 files made by macOS has a
+volume map at level 1 (root block 270, children 274 and 271); the committed
+`deepmap.raw` is that image. See "The object map with interior nodes" below.
 ## The mutation sweep, as of 0.4.2
 
 Every guard in the reader and the CLI was mutated in place and the suite was
@@ -245,3 +250,29 @@ has not found a bug.** Treating every survivor as a gap produces tests that
 assert tautologies. But "it survived" is a claim about *which line* was
 mutated as much as about the test, and a sweep that edits by substring can hit
 the wrong one of two identical guards.
+
+## The object map with interior nodes
+
+MacOS switches a volume's object map from a single leaf to a root with two
+children somewhere around two thousand inodes. It was listed as unsupported
+until a 2300-file image showed what that costs: the volume superblock parsed,
+the listing printed its counts, and then `search_map` saw `level == 1` and
+stopped - a volume with 2300 names reported as unreadable.
+
+The descent is the ordinary B-tree rule, and two details are easy to get
+wrong:
+
+- an interior entry's key is still `omap_key_t` (oid, xid) and its value is a
+  single `oid_t`. The child to follow is the **last** entry whose key is not
+  greater than the target: the entries are lower bounds of their children's
+  ranges, so the first key of a leaf is >= its entry in the parent. In the
+  2400-file image the root holds `(1028, 4) -> 274` and `(1140, 3) -> 271`;
+  oid 1028 and everything up to 1139 goes left;
+- a child's value is a physical block number, and the block's own `oid`
+  must equal it. The descent checks that rather than trusting the entry: the
+  cheapest wrong image is an entry naming block 0, which parses as a node
+  and fails far from the cause.
+
+The depth is bounded the same way the filesystem tree's is (`MAX_MAP_DEPTH`),
+because an entry naming its own block is one edited u64 away and a reader
+that recurses forever on a crafted image is worse than one that refuses it.

@@ -57,6 +57,8 @@ jobs:
         run: |
           moon run cmd/main -- internal/fixtures/fresh.raw
           moon run cmd/main -- internal/fixtures/populated.raw
+          set -o pipefail
+          moon run cmd/main -- --list internal/fixtures/deepmap.raw | tail -n 5
 
   # macOS is included because that is where the fixtures came from and it is
   # the platform a macOS-oriented reader will actually run on.
@@ -105,6 +107,8 @@ jobs:
         run: |
           moon run cmd/main -- internal/fixtures/fresh.raw
           moon run cmd/main -- internal/fixtures/populated.raw
+          set -o pipefail
+          moon run cmd/main -- --list internal/fixtures/deepmap.raw | tail -n 5
 
   # The status the badge shows. It reports both platform jobs and fails only
   # when the required Linux job did. On a push macOS is skipped rather than

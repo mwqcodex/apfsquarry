@@ -31,6 +31,8 @@ volume 0: Pop
   directories: 6
   encrypted:   false
   case-insensitive: true
+  formatted by: newfs_apfs (2811.160.7.0.4)
+  incompat:    0x1
   fs tree oid: 1028
   fs tree: oid 1028 at block 137
   entries: 12
@@ -62,6 +64,8 @@ volume 0: Pop
   directories: 6
   encrypted:   false
   case-insensitive: true
+  formatted by: newfs_apfs (2811.160.7.0.4)
+  incompat:    0x1
   fs tree oid: 1028
   fs tree: oid 1028 at block 137
   entries: 12
@@ -84,6 +88,49 @@ $ moon run cmd/main -- --extract=22:/tmp/big.bin internal/fixtures/populated.raw
 $ shasum -a 256 /tmp/big.bin
 f6e11f58a29c75773af6311623cf103268a536cb3d0b7bef268f1a95a1005909  /tmp/big.bin
 ```
+
+## Version and compatibility target
+
+APFS has no single version number field. What a container declares is a set
+of incompatible-feature bits in `nx_incompatible_features`, and a volume
+declares another set in `apfs_incompatible_features`, plus the name and build
+of the formatter in `apfs_formatted_by`.
+
+This reader targets **APFS version 2**: a container with
+`nx_incompatible_features` bit 1 (`VERSION2`) set, and no incompatible bit
+outside the set it knows. Every image in the repository was written by macOS
+26.6 (`newfs_apfs (2811.160.7.0.4)`) and says `VERSION2`. What is refused,
+by name, is:
+
+- **version 1 containers** (bit 0 instead of bit 1) - the 2017 layout,
+  whose offsets this reader was not checked against;
+- **unknown container or volume incompatible bits** - a bit not in the
+  known set means the format has said the layout may differ, and guessing is
+  how a reader returns plausible wrong answers. The sets known here:
+  - container: `VERSION2` (0x2), `FUSION` (0x100, itself refused - see below);
+  - volume: `CASE_INSENSITIVE` 0x1, `DATALESS_SNAPS` 0x2, `ENC_ROLLED` 0x4,
+    `NORMALIZATION_INSENSITIVE` 0x8, `INCOMPLETE_RESTORE` 0x10,
+    `SEALED_VOLUME` 0x20, `EXTENT_PREALLOC_FLAG` 0x80. Bits 0x40 and 0x100
+    are refused: the two reference headers name them differently, and a bit
+    whose meaning is not agreed cannot be said to leave the layout unchanged;
+- **Fusion containers** (bit 8): the second tier is a separate device, so the
+  first tier alone is a container with blocks missing.
+
+The full set of things the reader is built and tested against:
+
+| Area | Read | Not read |
+| --- | --- | --- |
+| Container | version 2, 4 KiB blocks, single tier, GPT or bare | Fusion, version 1, unknown incompat bits |
+| Volumes | superblock, name, counts, flags, formatter name, incompat bits | roles beyond the superblock |
+| Object maps | container and volume maps, any depth reached in testing (0 and 1) | - |
+| Filesystem tree | any depth (0..2 seen), interior and leaf nodes | records other than inode, dir record, xattr, extent |
+| File data | uncompressed extents, including holes and multiple runs | compressed (`com.apple.decmpfs`), encrypted volume data |
+| Names | UTF-8, up to 255 bytes, case-sensitive and case-insensitive volumes | Unicode normalisation (names are returned as stored) |
+| Snapshots | the snapshot tree oid in each object map (`omap_phys_t`) | browsing a snapshot |
+
+The images the tests read were made by macOS 26.6, whose formatter version
+is `2811.160.7.0.4`; `--list` prints that string and the volume's incompat
+bits so a caller can see what it is reading.
 
 ## What it reads
 
@@ -114,7 +161,14 @@ f6e11f58a29c75773af6311623cf103268a536cb3d0b7bef268f1a95a1005909  /tmp/big.bin
 - **Multi-level filesystem trees**: a volume with more than a leaf's worth of
   records has an interior root, and the walk descends through it, resolving
   each child through the volume's own object map. A 24 MB volume with 120 files
-  has a level-1 root with 13 children and reads correctly;
+  has a level-1 root with 13 children, and the 4 MB `deepmap.raw` fixture's
+  two-level tree reads correctly;
+- **Multi-level object maps**: an object map is a B-tree too, and macOS moves
+  a volume's map from one leaf to a root with two children at around two
+  thousand inodes. The map search descends interior nodes, following the
+  child whose key range covers the oid; children are physical blocks whose
+  header `oid` must equal the block number the entry named. The committed
+  `deepmap.raw` (2400 files, 4 MB) is exactly this shape;
 - **A `--long` listing**: `--list --long` adds each entry's mode, size and
   extent count, which needs the inode lookup rather than the directory record
   alone. The modes match `ls -l` on a live volume, sticky bit included;
@@ -127,21 +181,18 @@ f6e11f58a29c75773af6311623cf103268a536cb3d0b7bef268f1a95a1005909  /tmp/big.bin
 Stated plainly, because a reader that does not say where it stops is a reader
 whose wrong answers look like right ones.
 
-- **Encrypted volumes.** The volume metadata is readable and this library
-  reports the volume as encrypted; the file data is not, and the keybag
-  machinery to produce a key is not implemented;
+- **Encrypted volume data.** The volume metadata is readable and this
+  library reports the volume as encrypted, and a listing still works; the
+  file data is ciphertext and the keybag machinery to produce a key is not
+  implemented. `read_file` refuses with `Unsupported` rather than handing
+  back ciphertext as if it were the file;
 - **Writing.** Nothing in this library writes to an image. Writing APFS means
   maintaining the checkpoint chain and the space manager, which is a different
   project;
-- **Object maps with interior nodes.** Every container this reader has been
-  pointed at has a single-leaf map. A map large enough to need a second level
-  is reported as unsupported rather than searched wrongly. (The *filesystem*
-  tree's interior nodes are handled; an object map is a different tree and, in
-  every image seen here, a single leaf;)
-- **Compressed and encrypted file data.** A file whose content is compressed
-  (`com.apple.decmpfs`) or encrypted stores bytes that are not the file's
-  bytes, and this reader has neither the decompressor nor the key. It reports
-  what it finds rather than returning those bytes as if they were the content;
+- **Compressed file data.** A file whose content is compressed
+  (`com.apple.decmpfs`) stores bytes in the xattr, not in its extents, and
+  this reader has no decompressor. `read_file` on such a file returns the
+  extent bytes it can see - usually nothing - rather than decompressing;
 - **Snapshots as a browsing mode.** The snapshot metadata tree's oid is parsed
   but walking history is not implemented.
 
@@ -217,7 +268,7 @@ moon test --target wasm-gc
 moon test --target js
 ```
 
-88 tests: 27 that read the committed images and exercise the format end to end,
+98 tests: 37 that read the committed images and exercise the format end to end,
 40 that cover the edges the fixtures do not reach, and 21 for the command line.
 
 The edge cases are every error variant
@@ -230,9 +281,11 @@ All three backends, because `Int` is 32 bits on wasm-gc and js and 64 on native,
 and every offset here is an `Int64` precisely so that they agree.
 
 The fixtures in `internal/fixtures` were written by macOS: `fresh.raw` by
-`hdiutil create -fs APFS` as a whole-disk image, and `populated.raw` cut from
+`hdiutil create -fs APFS` as a whole-disk image, `populated.raw` cut from
 the partition device of a volume with directories, a symlink and a 100 KB
-file. `scripts/make_fixtures.sh` regenerates them on macOS.
+file, and `deepmap.raw` a 4 MB volume with 2400 empty files, whose object map
+is a root with two children rather than one leaf. `scripts/make_fixtures.sh`
+regenerates them on macOS.
 
 Five more variants are *not* committed as images. Each is `populated.raw`
 with a handful of bytes changed and that block's checksum recomputed, and each

@@ -1465,3 +1465,328 @@ test "a symlink whose target length fits still decodes" {
   }
   assert_eq(target, "a.txt")
 }
+
+///|
+test "a volume whose object map has interior nodes is searched through them" {
+  let image = match fixture("deepmap.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: deepmap.raw not present")
+      return
+    }
+  }
+  // macOS switches a volume's object map from one leaf to a root + two
+  // leaves at about two thousand inodes: this 4 MB volume holds 2400 empty
+  // files, and the map's root (block 270) is level 1 with two children (274
+  // and 271). The reader used to raise Unsupported here, so the volume
+  // listed nothing; the fix is the descent in `search_map`.
+  let c = read_container_at(image, 0L, 4096L) catch {
+    e => {
+      fail("read_container_at: \{e.to_string()}")
+      return
+    }
+  }
+  let v = c.volume(0) catch {
+    e => {
+      fail("volume: \{e.to_string()}")
+      return
+    }
+  }
+  assert_eq(v.name, "DeepMap")
+  let fs = v.file_system() catch {
+    e => {
+      fail("file_system: \{e.to_string()}")
+      return
+    }
+  }
+  let entries = fs.entries() catch {
+    e => {
+      fail("entries: \{e.to_string()}")
+      return
+    }
+  }
+  // 2400 files + the volume's own entries (private-dir, root, .fseventsd, the
+  // fseventsd uuid, the directory and the per-file bookkeeping).
+  assert_true(entries.length() > 2400)
+  let mut files = 0
+  let mut saw_0000 = false
+  let mut saw_2399 = false
+  for e in entries {
+    if e.parent == 18L {
+      files = files + 1
+      if e.name == "f0000.txt" {
+        saw_0000 = true
+      }
+      if e.name == "f2399.txt" {
+        saw_2399 = true
+      }
+    }
+  }
+  assert_eq(files, 2400)
+  assert_true(saw_0000)
+  assert_true(saw_2399)
+}
+
+///|
+test "an interior map entry whose child is not the block it names is refused" {
+  let source = match fixture("deepmap.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: deepmap.raw not present")
+      return
+    }
+  }
+  // The map's root at block 270 holds two entries (child 274 and 271) at the
+  // tail of the block. Pointing the first at block 0 (the container
+  // superblock, whose own `oid` is 1) makes the child head disagree with the
+  // block number the entry named. Following it would parse a superblock as a
+  // B-tree node; the check turns it into a diagnosis.
+  let m = editable(source)
+  let bs = 4096
+  // entry 0's value sits at 4048 and entry 1's at 4040; only the first is
+  // overwritten so the test is about that entry.
+  poke_u64(m, 270 * bs + 4048, 0UL)
+  refix_checksum_at(m, 270 * bs, bs)
+  let img = m.unsafe_reinterpret_as_bytes()
+  let c = read_container_at(img, 0L, 4096L) catch { _ => return }
+  let v = c.volume(0) catch { _ => return }
+  let outcome = try_fail(fn() -> Unit raise DecodeError {
+    let _ = v.file_system()
+  })
+  match outcome {
+    Ok(_) => fail("a child whose block is a different object was read")
+    Err(e) => assert_true(e.to_string().contains("is object 1"))
+  }
+}
+
+///|
+test "an interior map node pointing at itself stops at the depth limit" {
+  let source = match fixture("deepmap.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: deepmap.raw not present")
+      return
+    }
+  }
+  // Both entries of the map root at 270 are made to name block 270 itself.
+  // Its header `oid` is 270, so the child check passes and the descent loops;
+  // the depth limit is what turns that into an error instead of a hang.
+  let m = editable(source)
+  let bs = 4096
+  poke_u64(m, 270 * bs + 4048, 270UL)
+  poke_u64(m, 270 * bs + 4040, 270UL)
+  refix_checksum_at(m, 270 * bs, bs)
+  let img = m.unsafe_reinterpret_as_bytes()
+  let c = read_container_at(img, 0L, 4096L) catch { _ => return }
+  let v = c.volume(0) catch { _ => return }
+  let outcome = try_fail(fn() -> Unit raise DecodeError {
+    let _ = v.file_system()
+  })
+  match outcome {
+    Ok(_) => fail("a self-referential map child was followed")
+    Err(e) => {
+      let msg = e.to_string()
+      assert_true(msg.contains("ancestor"))
+      assert_true(msg.contains("object map"))
+    }
+  }
+}
+
+///|
+test "reading a file's data from an encrypted volume is refused" {
+  let source = match fixture("populated.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: populated.raw not present")
+      return
+    }
+  }
+  // `apfs_fs_flags` at 264 of the volume superblock (block 143) carries
+  // APFS_FS_UNENCRYPTED in bit 0. Clearing it marks the volume encrypted;
+  // the metadata still parses and a listing still works, but the data bytes
+  // would be ciphertext, so read_file says Unsupported instead of returning
+  // them as if they were the file.
+  let m = editable(source)
+  poke_u64(m, 143 * 4096 + 264, 0UL)
+  refix_checksum_at(m, 143 * 4096, 4096)
+  let img = m.unsafe_reinterpret_as_bytes()
+  let c = read_container_at(img, 0L, 4096L) catch { _ => return }
+  let v = c.volume(0) catch { _ => return }
+  assert_eq(v.encrypted, true)
+  let fs = v.file_system() catch {
+    e => {
+      fail("file_system: \{e.to_string()}")
+      return
+    }
+  }
+  let outcome = try_fail(fn() -> Unit raise DecodeError {
+    let _ = fs.read_file(22L)
+  })
+  match outcome {
+    Ok(_) => fail("a file's ciphertext was returned as its content")
+    Err(e) =>
+      match e {
+        Unsupported(what~) => assert_true(what.contains("encrypted"))
+        _ => fail("expected Unsupported about encryption, got \{e.to_string()}")
+      }
+  }
+}
+
+///|
+test "the volume reports who formatted it and which incompat bits it sets" {
+  let image = match fixture("populated.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: populated.raw not present")
+      return
+    }
+  }
+  let c = read_container_at(image, 0L, 4096L) catch { _ => return }
+  let v = c.volume(0) catch { _ => return }
+  // `apfs_formatted_by.id` at byte 272 of the volume superblock: the
+  // formatter's own version string, which is the closest thing an APFS image
+  // has to a version number.
+  assert_true(v.formatted_by.has_prefix("newfs_apfs ("))
+  // `apfs_incompatible_features` is 1 (CASE_INSENSITIVE) on this volume.
+  assert_eq(v.incompatible_features, 1UL)
+}
+
+///|
+test "an unknown volume incompat bit is refused rather than ignored" {
+  let source = match fixture("populated.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: populated.raw not present")
+      return
+    }
+  }
+  let m = editable(source)
+  poke_u64(m, 143 * 4096 + 56, 0x8000_0000_0000_0001UL)
+  refix_checksum_at(m, 143 * 4096, 4096)
+  let img = m.unsafe_reinterpret_as_bytes()
+  let c = read_container_at(img, 0L, 4096L) catch { _ => return }
+  let outcome = try_fail(fn() -> Unit raise DecodeError { let _ = c.volume(0) })
+  match outcome {
+    Ok(_) => fail("an unknown incompat bit was accepted")
+    Err(e) => assert_true(e.to_string().contains("incompatible features"))
+  }
+}
+
+///|
+test "an unknown container incompat bit is refused rather than ignored" {
+  let source = match fixture("populated.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: populated.raw not present")
+      return
+    }
+  }
+  let m = editable(source)
+  // `nx_incompatible_features` at byte 64 of the container superblock.
+  poke_u64(m, 64, 0x8000_0000_0000_0000UL)
+  refix_checksum_at(m, 0, 4096)
+  let img = m.unsafe_reinterpret_as_bytes()
+  let outcome = try_fail(fn() -> Unit raise DecodeError {
+    let _ = read_container_at(img, 0L, 4096L)
+  })
+  match outcome {
+    Ok(_) => fail("an unknown container incompat bit was accepted")
+    Err(e) => assert_true(e.to_string().contains("incompatible features"))
+  }
+}
+
+///|
+test "a Fusion container is refused, not read as a half container" {
+  let source = match fixture("populated.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: populated.raw not present")
+      return
+    }
+  }
+  // `nx_incompatible_features` bit 8 is FUSION. The second tier lives on a
+  // separate device, so the first tier read alone is a container with blocks
+  // missing. This image has no second tier and is refused for the same
+  // reason: a reader that cannot see the whole container must not pretend
+  // the part it has is the whole.
+  let m = editable(source)
+  poke_u64(m, 64, 0x102UL)
+  refix_checksum_at(m, 0, 4096)
+  let img = m.unsafe_reinterpret_as_bytes()
+  let outcome = try_fail(fn() -> Unit raise DecodeError {
+    let _ = read_container_at(img, 0L, 4096L)
+  })
+  match outcome {
+    Ok(_) => fail("a Fusion container was read as a complete one")
+    Err(e) => assert_true(e.to_string().contains("Fusion"))
+  }
+}
+
+///|
+test "an APFS version 1 container is refused by name, not misread" {
+  let source = match fixture("populated.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: populated.raw not present")
+      return
+    }
+  }
+  // APFS version 1 (2017) and version 2 (everything current) differ in
+  // structures this reader was not checked against. Every image here is
+  // version 2 (`nx_incompatible_features` bit 1). A version 1 bit alone is
+  // refused with the version in the message, which is the "version and
+  // compatibility target" stated in the README rather than guessed at.
+  let m = editable(source)
+  poke_u64(m, 64, 0x1UL)
+  refix_checksum_at(m, 0, 4096)
+  let img = m.unsafe_reinterpret_as_bytes()
+  let outcome = try_fail(fn() -> Unit raise DecodeError {
+    let _ = read_container_at(img, 0L, 4096L)
+  })
+  match outcome {
+    Ok(_) => fail("a version 1 container was read as version 2")
+    Err(e) => {
+      let msg = e.to_string()
+      assert_true(msg.contains("version 1"))
+      assert_true(msg.contains("version 2"))
+    }
+  }
+}
+
+///|
+test "a volume incompat bit whose meaning is not agreed is refused" {
+  let source = match fixture("populated.raw") {
+    Some(b) => b
+    None => {
+      println("skipping: populated.raw not present")
+      return
+    }
+  }
+  // 0x40 is called PFK by the Linux driver and reserved by apfs-fuse; 0x100
+  // is secondary-fsroot in one and unnamed in the other. A bit whose meaning
+  // the two references disagree on is one this reader cannot claim leaves
+  // the layout unchanged. 0x80 (extent prealloc) is accepted - it only lets
+  // an extent run past end of file, which read_file clips.
+  let m = editable(source)
+  poke_u64(m, 143 * 4096 + 56, 0x40UL)
+  refix_checksum_at(m, 143 * 4096, 4096)
+  let img = m.unsafe_reinterpret_as_bytes()
+  let c = read_container_at(img, 0L, 4096L) catch { _ => return }
+  let outcome = try_fail(fn() -> Unit raise DecodeError { let _ = c.volume(0) })
+  match outcome {
+    Ok(_) => fail("an unrecognised incompat bit was accepted")
+    Err(e) => assert_true(e.to_string().contains("incompatible features"))
+  }
+  let m2 = editable(source)
+  poke_u64(m2, 143 * 4096 + 56, 0x81UL)
+  refix_checksum_at(m2, 143 * 4096, 4096)
+  let img2 = m2.unsafe_reinterpret_as_bytes()
+  let c2 = read_container_at(img2, 0L, 4096L) catch { _ => return }
+  let v2 = c2.volume(0) catch {
+    e => {
+      fail("0x80 should be accepted: \{e.to_string()}")
+      return
+    }
+  }
+  assert_eq(v2.incompatible_features, 0x81UL)
+}

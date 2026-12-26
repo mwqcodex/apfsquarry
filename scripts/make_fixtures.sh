@@ -86,8 +86,38 @@ make_populated() {
   echo "wrote populated.raw ($(wc -c < "$dest/populated.raw") bytes)"
 }
 
-# Only two images live in `internal/fixtures`, both written by macOS. The
-# damaged variants a test needs - a second occupied volume slot, a superblock
+# deepmap.raw is the third committed image: a 4 MB volume with 2400 empty
+# files, so the volume's object map grows from one leaf to a root with two
+# children. That is the shape `search_map` used to refuse.
+make_deepmap() {
+  local dest="${1:-$out}"
+  local img="$work/deepmap.dmg"
+  hdiutil create -size 4m -fs APFS -volname DeepMap -o "$img" -quiet
+  local dev
+  dev=$(hdiutil attach -nomount "$img" | tail -1 | awk '{print $1}')
+  cleanup_dev="$dev"
+  diskutil mount "$dev" >/dev/null
+  local vol
+  vol=$(diskutil info "$dev" | awk -F': *' '/Mount Point/ {print $2}')
+  if [ -z "$vol" ]; then
+    echo "could not find the mount point for $dev" >&2
+    exit 1
+  fi
+  mkdir -p "$vol/d"
+  # 2400 empty files is past the point where the volume map is a single
+  # leaf: the root comes out at level 1 with two children.
+  for i in $(seq -w 0 2399); do
+    : > "$vol/d/f$i.txt"
+  done
+  sync
+  diskutil unmount "$vol" >/dev/null
+  dd if="${dev%%s[0-9]*}" of="$dest/deepmap.raw" bs=1m 2>/dev/null
+  hdiutil detach "${dev%%s[0-9]*}" -force -quiet
+  cleanup_dev=""
+  echo "wrote deepmap.raw ($(wc -c < "$dest/deepmap.raw") bytes)"
+}
+
+# The damaged variants a test needs - a second occupied volume slot, a superblock
 # whose block size disagrees with the reader's, a map that answers with a valid
 # block of the wrong kind, names that are not ASCII, a volume in the last of
 # the 100 slots - are derived in memory by the tests themselves, in
@@ -113,8 +143,9 @@ if [ "${1:-}" = "--check" ]; then
   mkdir -p "$work/regen"
   make_fresh "$work/regen" >/dev/null
   make_populated "$work/regen" >/dev/null
+  make_deepmap "$work/regen" >/dev/null
   failed=0
-  for name in fresh populated; do
+  for name in fresh populated deepmap; do
     committed=$(describe "$out/$name.raw")
     regen=$(describe "$work/regen/$name.raw" 2>/dev/null || true)
     if [ -z "$regen" ]; then
@@ -183,4 +214,5 @@ fi
 mkdir -p "$out"
 make_fresh
 make_populated
+make_deepmap
 echo "done"

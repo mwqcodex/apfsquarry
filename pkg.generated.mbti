@@ -173,6 +173,8 @@ pub(all) struct Volume {
   file_count : Int64
   dir_count : Int64
   block_size : Int64
+  formatted_by : String
+  incompatible_features : UInt64
 }
 pub fn Volume::file_system(Self) -> FileSystem raise DecodeError
 

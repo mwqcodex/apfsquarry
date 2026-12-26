@@ -210,6 +210,8 @@ fn run(
         println("  directories: \{v.dir_count}")
         println("  encrypted:   \{v.encrypted}")
         println("  case-insensitive: \{v.case_insensitive}")
+        println("  formatted by: \{v.formatted_by}")
+        println("  incompat:    0x\{@lib.hex64(v.incompatible_features)}")
         println("  fs tree oid: \{v.root_tree_oid}")
         if list {
           print_tree(v, long)

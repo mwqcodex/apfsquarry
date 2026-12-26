@@ -82,10 +82,10 @@ const DREC_TYPE_MASK : Int32 = 0xF
 /// error message quoting the id matches the on-disk field, while a block
 /// number is what a reader has to be handed to fetch the bytes.
 ///
-/// The walk reads leaf nodes only. An interior node holds virtual child ids
-/// that the volume's own object map has to resolve, and resolving them is the
-/// next step rather than something this type already does; asking one for its
-/// entries raises `Unsupported` instead of returning the wrong blocks.
+/// The walk descends interior nodes too: an interior node holds virtual child
+/// ids that the volume's own object map resolves, and each child is walked in
+/// turn. The depth is bounded, so a crafted cycle is a diagnosis rather than
+/// a stack overflow.
 pub(all) struct FileSystem {
   container : Container
   volume : Volume
@@ -135,7 +135,7 @@ fn Volume::resolve(self : Volume, oid : Int64) -> Int64 raise DecodeError {
   let node = parse_node(self.container.block(tree_oid))
   let key_len = if node.key_size > 0L { node.key_size } else { 16L }
   let val_len = if node.val_size > 0L { node.val_size } else { 16L }
-  search_map(node, oid, key_len, val_len)
+  search_map(self.container, node, oid, key_len, val_len)
 }
 
 ///|

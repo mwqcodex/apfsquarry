@@ -131,7 +131,33 @@ pub fn read_container_at(
   let block_count = c.u64("nx_block_count").reinterpret_as_int64()
   let _features = c.u64("nx_features")
   let _ro_compat = c.u64("nx_readonly_compatible_features")
-  let _incompat = c.u64("nx_incompatible_features")
+  let incompat = c.u64("nx_incompatible_features")
+  // `nx_incompatible_features` is the container's version statement: the
+  // format has no numeric version field, only these bits. Bit 0 is
+  // `VERSION1` (the 2017 layout), bit 1 is `VERSION2` (everything macOS has
+  // written since), bit 8 is `FUSION`. This reader is verified against
+  // Version 2 only. A Version 1 container or an unknown bit means a layout
+  // the offsets here were not checked against, so refuse rather than guess.
+  if (incompat & 0x1UL) != 0UL {
+    raise Unsupported(
+      what="APFS version 1 container (this reader is verified against version 2)",
+    )
+  }
+  let container_unknown = incompat &
+    (0xFFFF_FFFF_FFFF_FFFFUL ^ (0x2UL | 0x100UL))
+  if container_unknown != 0UL {
+    raise Unsupported(
+      what="container incompatible features 0x\{hex64(container_unknown)}",
+    )
+  }
+  // A Fusion container spans two drives: this image is only the first tier,
+  // and the second is a separate file. Reading the first tier alone returns
+  // a container with pieces missing rather than an error, so say so instead.
+  if (incompat & 0x100UL) != 0UL {
+    raise Unsupported(
+      what="Fusion container (the second tier is a separate device and is not read)",
+    )
+  }
   let uuid = FixedArray::make(16, b'\x00')
   let mut i = 0
   while i < 16 {
@@ -317,33 +343,100 @@ pub fn Container::virtual_to_physical(
   // fixed-size, so those are preferred when present.
   let key_len = if node.key_size > 0L { node.key_size } else { 16L }
   let val_len = if node.val_size > 0L { node.val_size } else { 16L }
-  search_map(node, oid, key_len, val_len)
+  search_map(self, node, oid, key_len, val_len)
 }
 
 ///|
-/// Searches an object map node for `oid`, returning the physical block.
+/// The deepest an object map is allowed to be.
 ///
-/// Only leaf nodes are searched. A non-leaf node holds keys that are upper
-/// bounds for the child subtrees, and descending correctly means picking the
-/// first child whose key is greater than the target, then reading
-/// `oid` from that child - the value of a non-leaf entry is a single
-/// `oid_t`. That descent is not implemented here because every container this
-/// reader has been pointed at has a map with a single leaf root; a map large
-/// enough to need interior nodes is reported as unsupported rather than
-/// searched wrongly.
+/// Like the filesystem tree, an object map is a B-tree some crafted image can
+/// make point at itself. Descending stops at this depth with a diagnosis
+/// instead of recursing until the stack runs out.
+const MAX_MAP_DEPTH : Int32 = 16
+
+///|
+/// Searches an object map for `oid`, returning the physical block.
+///
+/// The tree is walked from the root down: a node with `level > 0` is an
+/// interior node whose entries are `omap_key_t` keys and single `oid_t`
+/// children, not mappings. The child to follow is the last entry whose key is
+/// not greater than the target - the entries are the lower bounds of their
+/// children's key ranges, so the answer is in the child whose successor's key
+/// is above the target. Because the lookup here wants the newest version of
+/// an object (there is no transaction id context, see the leaf scan below),
+/// the target sorts as `(oid, UInt64 max)`.
+///
+/// Children of an object map are physical blocks: the map's own B-tree carries
+/// `OBJ_PHYSICAL`, and a child's `oid` equals its block number, which the
+/// descent checks rather than trusting. A virtual child would need the map
+/// again to resolve, which is the one thing a map cannot do for itself.
+///
+/// Descending matters in practice: macOS moves the volume's object map to a
+/// two-level tree at roughly two thousand inodes (2300 files was enough), and
+/// a reader that stopped at the root called such a volume unreadable. The
+/// committed `deepmap.raw` fixture is exactly that shape.
 ///
 /// The same search serves both maps in a container: they hold the same key and
-/// value types, and the only difference is which node is handed in.
+/// value types, and the only difference is which tree is handed in.
 fn search_map(
-  node : BTreeNode,
+  container : Container,
+  root : BTreeNode,
   oid : Int64,
   key_len : Int64,
   val_len : Int64,
 ) -> Int64 raise DecodeError {
-  if node.level != 0 {
-    raise Unsupported(
-      what="object map with interior nodes (a multi-level B-tree)",
-    )
+  let mut node = root
+  let mut depth = 0
+  while node.level != 0 {
+    if depth > MAX_MAP_DEPTH {
+      raise Corrupt(
+        what="object map",
+        detail="descended \{depth} levels; a child pointer is pointing back at an ancestor",
+      )
+    }
+    let mut pick = -1
+    let mut i = 0
+    while i < node.nkeys {
+      let (key, _val) = node.entry(i, key_len, 8L)
+      if key.length() < 16 {
+        raise Corrupt(
+          what="object map key",
+          detail="entry \{i} has a \{key.length()}-byte key, expected 16",
+        )
+      }
+      let kc = Cursor::new(key.to_owned())
+      let koid = kc.u64("omap_key.oid").reinterpret_as_int64()
+      // The target is (oid, +inf): every entry with a smaller or equal oid is
+      // eligible, and the last of them is the child whose range covers `oid`.
+      if koid <= oid {
+        pick = i
+      }
+      i = i + 1
+    }
+    if pick < 0 {
+      raise Corrupt(
+        what="object map",
+        detail="no mapping for virtual object \{oid}",
+      )
+    }
+    let (_key, val) = node.entry(pick, key_len, 8L)
+    if val.length() < 8 {
+      raise Corrupt(
+        what="object map value",
+        detail="interior entry \{pick} has a \{val.length()}-byte value, shorter than an oid",
+      )
+    }
+    let vc = Cursor::new(val.to_owned())
+    let child_oid = vc.u64("omap_val.child_oid").reinterpret_as_int64()
+    let child_block = container.block(child_oid)
+    if child_block.oid.reinterpret_as_int64() != child_oid {
+      raise Corrupt(
+        what="object map",
+        detail="interior entry \{pick} names child \{child_oid}, but block \{child_oid} is object \{child_block.oid}",
+      )
+    }
+    node = parse_node(child_block)
+    depth = depth + 1
   }
   let mut i = 0
   let mut best_paddr : Int64 = -1L
